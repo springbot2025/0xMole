@@ -3,9 +3,10 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
-from submission_agent.data_pipeline import EventRepository, load_scenario
+from submission_agent.data_pipeline import EventRepository, event_review_summary, load_scenario
 
 
 class DataTests(unittest.TestCase):
@@ -36,6 +37,21 @@ class DataTests(unittest.TestCase):
             self.assertNotEqual(events[0].process_key, events[7].process_key)
             with closing(sqlite3.connect(db)) as connection:
                 self.assertEqual(connection.execute("SELECT COUNT(*) FROM events").fetchone()[0], 8)
+
+    def test_review_summary_prioritizes_module_context_within_utf8_budget(self):
+        sample = Path(__file__).resolve().parents[1] / "sample" / "SYNTHETIC"
+        event = replace(load_scenario(sample)[0], event_type="module", raw={
+            "SourceType": "sysmon", "EventID": 7, "Image": "C:/app.exe",
+            "ImageLoaded": "C:/modules/library.dll", "CommandLine": "命令" * 160,
+            "Message": "文本" * 160, "Request": "请求" * 160, "raw_text": "unmapped input",
+        })
+        summary = event_review_summary(event)
+        self.assertTrue(summary.startswith("source=sysmon | type=module | EventID=7"))
+        self.assertIn("ImageLoaded=C:/modules/library.dll", summary)
+        self.assertIn("Image=C:/app.exe", summary)
+        self.assertIn("CommandLine=命令", summary)
+        self.assertNotIn("unmapped input", summary)
+        self.assertLessEqual(len(summary.encode("utf-8")), 450)
 
     def test_rejects_location_outside_scenario(self):
         with tempfile.TemporaryDirectory() as directory:

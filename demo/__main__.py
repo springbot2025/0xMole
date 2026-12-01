@@ -13,7 +13,7 @@ import time
 
 from submission_agent.data_pipeline import load_scenario
 from submission_agent.detection import analyze
-from submission_agent.agent.review import apply_reviews
+from submission_agent.agent.review import apply_reviews, review_candidates
 from submission_agent.agent.reviewer import ReviewSession
 from submission_agent.adapters.zircolite import run_zircolite
 
@@ -84,14 +84,7 @@ def run(args) -> dict:
             print(f"  {c['physical_id']} | {c['source']} | score={c['score']:.2f}")
             for reason in c["reasons"]:
                 print(f"    依据：{reason}")
-        candidates = []
-        if args.review != "off":
-            review_batch = analysis["candidates"][:6]
-            review_ids = {c["physical_id"] for c in review_batch}
-            raw_by_id = {e.physical_id: e.raw for e in events if e.physical_id in review_ids}
-            for c in review_batch:
-                summary = json.dumps(raw_by_id[c["physical_id"]], ensure_ascii=False)[:1000]
-                candidates.append(dict(c, summary=summary))
+        candidates = review_candidates(events, analysis) if args.review != "off" else []
         reviews, review_info = reviewer.review(candidates, args.review)
         if reviews:
             analysis = apply_reviews(analysis, reviews)

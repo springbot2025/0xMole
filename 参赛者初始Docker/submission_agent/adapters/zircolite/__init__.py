@@ -12,6 +12,12 @@ from pathlib import Path
 from ...domain import Event
 
 
+# The bundled SQL predicates use these normalized columns. Python correlation
+# keeps the full event; Zircolite only returns the physical evidence ID.
+RULE_FIELDS = ("EventID", "SourceType", "Image", "CommandLine", "ParentImage",
+               "TargetImage", "GrantedAccess")
+
+
 def run_zircolite(
     events: list[Event], work_dir: Path, command: list[str] | None = None, timeout: int = 30,
 ) -> tuple[list[dict], dict]:
@@ -39,8 +45,8 @@ def run_zircolite(
     # Zircolite strips underscores from field names; keep the private ID key alphanumeric.
     with input_file.open("w", encoding="utf-8") as stream:
         for event in events:
-            row = {key: value for key, value in event.raw.items()
-                   if key != "raw_text" and isinstance(value, (str, int, float, bool, type(None)))}
+            row = {key: event.raw[key] for key in RULE_FIELDS
+                   if key in event.raw and isinstance(event.raw[key], (str, int, float, bool, type(None)))}
             row["molephysicalid"] = event.physical_id
             stream.write(json.dumps(row) + "\n")
     # Never reuse an old detection file after an unsuccessful external run.

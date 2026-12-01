@@ -16,7 +16,9 @@ RUN python -m zipfile -e /tmp/zircolite.zip /tmp/source && \
 
 FROM ${PYTHON_BASE}
 WORKDIR /opt/contest
+ARG MOLE_VERIFIED_TOKEN_LIMITS=0
 ENV PYTHONPATH=/opt/contest PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONHASHSEED=0 \
+    MOLE_VERIFIED_TOKEN_LIMITS=${MOLE_VERIFIED_TOKEN_LIMITS} \
     ZIRCOLITE_CMD="/opt/engine/bin/python /opt/zircolite/zircolite.py"
 COPY --from=engine /opt/engine /opt/engine
 COPY --from=engine /opt/zircolite /opt/zircolite
