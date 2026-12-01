@@ -3,7 +3,7 @@ import unittest
 
 from submission_agent.correlation import EvidenceIndex
 from submission_agent.detection import analyze
-from submission_agent.agent.review import apply_reviews
+from submission_agent.agent.review import apply_reviews, review_candidates
 from submission_agent.scoring import reselect
 from submission_agent.domain import Event
 
@@ -25,6 +25,32 @@ def network(physical_id="pr-net", **kwargs):
 
 
 class DetectionTests(unittest.TestCase):
+    def test_sysmon_can_corroborate_download_sideload_without_ecar(self):
+        directory = "C:/Users/user/Downloads/tool/"
+        program = directory + "tool.exe"
+        start = replace(event("start", command=None), raw={"Image": program, "SourceType": "sysmon"})
+        module = replace(event("module", kind="other", command=None), raw={
+            "SourceType": "sysmon", "EventID": 7, "Image": program, "ImageLoaded": directory + "version.dll"})
+        prediction = analyze([start, module], [])["prediction"]
+        self.assertEqual(prediction["physical_id_set"], ["module", "start"])
+        self.assertEqual(prediction["ta_physical_ids"]["TA0005"], ["module"])
+        ordinary = replace(module, raw={**module.raw, "ImageLoaded": directory + "app.dll"})
+        self.assertEqual(analyze([start, ordinary], [])["prediction"]["physical_id_set"], [])
+
+    def test_tactic_top_three_use_evidence_location_for_equal_scores(self):
+        starts = [event(f"start-{i}", key=f"process-{i}") for i in range(4)]
+        starts = [replace(start, linenumber=i + 1, raw={**start.raw, "SourceType": "ecar"})
+                  for i, start in enumerate(starts)]
+        flows = [network(f"flow-{i}", key=f"process-{i}") for i in range(4)]
+        flows = [replace(flow, raw={**flow.raw, "SourceType": "sysmon" if i == 3 else "ecar"})
+                 for i, flow in enumerate(flows)]
+        expected = ["start-3", "start-0", "start-1"]
+        self.assertEqual(analyze(starts + flows, [])["prediction"]["ta_physical_ids"]["TA0002"], expected)
+        renamed = [replace(record, physical_id=f"renamed-{i}") for i, record in enumerate(reversed(starts + flows))]
+        original_ids = {new.physical_id: old.physical_id for new, old in zip(renamed, reversed(starts + flows))}
+        result = analyze(renamed, [])["prediction"]["ta_physical_ids"]["TA0002"]
+        self.assertEqual([original_ids[pid] for pid in result], expected)
+
     def test_normal_powershell_and_keyword_only_are_not_alerts(self):
         events = [event("pr-normal", command="powershell.exe Get-Date"),
                   event("pr-text", command="echo powershell -EncodedCommand data")]
@@ -104,6 +130,52 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(set(result["prediction"]["physical_id_set"]), {"writer", "reader", "write", "load"})
         other_host = replace(load, hostname="other")
         self.assertEqual(analyze([writer, reader, write, other_host], [])["prediction"]["physical_id_set"], [])
+
+    def test_sideload_tactic_requires_corroboration_and_non_system_module_location(self):
+        def predictions(directory, dll, corroborated):
+            folder = "C:/" + directory + "/"
+            writer = replace(event("writer", key="writer", command=None), raw={
+                "Image": "C:/Windows/System32/cmd.exe", "ParentImage": "C:/Windows/System32/services.exe"})
+            reader = replace(event("reader", key="reader", command=None), raw={"Image": folder + "app.exe"})
+            write = replace(event("write", key=None, kind="file", timestamp="2026-12-01T00:00:01Z"),
+                            raw={"SourceType": "ecar", "actorID": "writer", "object": "FILE", "action": "CREATE", "FilePath": folder + dll})
+            load = replace(event("load", key=None, kind="module", timestamp="2026-12-01T00:00:02Z"),
+                           raw={"SourceType": "ecar", "actorID": "reader", "object": "MODULE", "action": "LOAD",
+                                "FilePath": folder + dll, "Image": folder + "app.exe"})
+            records = [reader, load] + ([writer, write] if corroborated else [])
+            return analyze(records, [])["prediction"]["ta_physical_ids"].get("TA0005", [])
+
+        self.assertEqual(predictions("apps", "version.dll", True), ["load"])
+        self.assertEqual(predictions("apps", "version.dll", False), [])
+        self.assertEqual(predictions("Windows/System32", "version.dll", True), [])
+        self.assertEqual(predictions("apps", "app-private.dll", True), [])
+
+    def test_review_prioritizes_untagged_cross_source_evidence(self):
+        ids = [f"selected-{i}" for i in range(6)]
+        trial_ids = [*ids, "untagged", "mandatory", "below-threshold", "same", "cross"]
+        events = [replace(event(pid), raw={"SourceType": "zeek" if pid == "cross" else "sysmon"}) for pid in trial_ids]
+        candidates = [
+            {"physical_id": pid, "candidate_id": pid, "selected": pid in ids, "score": score,
+             "tactics": ["TA0002"] if pid == ids[0] else [], "evidence_ids": [pid, *links], "reasons": []}
+            for pid, score, links in [
+                (ids[0], 0.89, ["cross"]),
+                *((pid, 0.85, ["same"]) for pid in ids[1:]),
+                ("untagged", 0.76, ["same", "cross"]),
+                ("mandatory", 0.90, ["cross"]),
+                ("below-threshold", 0.74, ["cross"]),
+            ]
+        ]
+        analysis = {"candidates": candidates, "selection": {"thresholds": {"minimum_evidence": 0.75}}}
+        batch = review_candidates(events, analysis)
+        self.assertEqual([c["physical_id"] for c in batch], ["untagged", *ids[:5]])
+        self.assertEqual(batch[0]["evidence_ids"], ["untagged", "cross"])
+        self.assertIn("source=zeek", batch[0]["context"]["summary"])
+        self.assertEqual(batch[2]["evidence_ids"], [ids[1], "same"])
+
+    def test_uncertain_review_keeps_prediction(self):
+        original = analyze([event("pr-seed"), network()], [])
+        reviews = [{"candidate_id": "pr-net", "decision": "uncertain", "tactics": [], "evidence_ids": []}]
+        self.assertEqual(apply_reviews(original, reviews)["prediction"], original["prediction"])
 
     def test_review_cannot_drop_mandatory_seed_and_reselects_medium(self):
         original = analyze([event("pr-seed"), network()], [])

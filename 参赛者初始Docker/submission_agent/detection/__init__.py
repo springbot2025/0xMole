@@ -3,15 +3,34 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from ipaddress import ip_address
+from pathlib import Path
 import re
 
 from ..correlation import EvidenceIndex, host, image, process_identity, same_account, sessions, timestamp
 from ..domain import Event
 from ..scoring import HIGH_CONFIDENCE, MINIMUM_EVIDENCE, CORRELATION_SECONDS, select_candidates
+from .linux import linux_process_exit, linux_tls_anchor, local_launch_peers
+from .windows import enrich_windows
 
 _LOCAL_PATHS = ("/usr/local/bin/", "/usr/local/sbin/", "/tmp/", "/var/tmp/", "/dev/shm/")
 _SHELLS = {"bash", "sh", "dash", "zsh", "fish", "ksh"}
 _INTERPRETERS = {"cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe"}
+# Positive DLL basenames from Sigma 4fc0deee-0057-4998-ab31-d24e46e0aba4,
+# Nasreddine Bencherchali (Nextron Systems), licensed under DRL-1.1.txt.
+# https://github.com/wagga40/Zircolite/blob/ebfc85bb5fdff500081ce693760a7a5f9b46b609/rules/rules_windows_sysmon.json
+_SYSTEM_DLLS = frozenset(Path(__file__).with_name("system_dlls.txt").read_text().splitlines())
+
+
+def _sideload_evidence(event):
+    if event.event_type != "module" and event.raw.get("EventID") != 7:
+        return False
+    module = image(event.raw.get("FilePath") or event.raw.get("ImageLoaded"))
+    directory, _, name = module.rpartition("/")
+    return (name in _SYSTEM_DLLS and re.match(r"^[a-z]:/", module) is not None
+            and directory == image(event.raw.get("Image")).rpartition("/")[0]
+            and not re.match(r"^[a-z]:/windows/(system32|syswow64|winsxs|systemtemp|sychpe32)/", module))
+
+
 _RULES = {
     "78567729-ccc2-4cbb-9f67-04b4c0983c01": (0.65, "TA0002"),
     "78567729-ccc2-4cbb-9f67-04b4c0983c02": (0.71, "TA0006"),
@@ -83,6 +102,7 @@ def analyze(events: list[Event], hits: list[dict], *, correlate=True, coverage=T
     shapes = Counter(_process_shape(e) for e in events if e.event_type == "process")
     ps_seeds = set()
     interactive = []
+    local = []
     for event in events:
         if event.event_type != "process":
             continue
@@ -96,12 +116,28 @@ def analyze(events: list[Event], hits: list[dict], *, correlate=True, coverage=T
         if shape[2].rsplit("/", 1)[-1] in _SHELLS and shape[1].startswith("/") and shapes[shape] <= 2:
             interactive.append(event)
             if shape[1].startswith(_LOCAL_PATHS) and event.parent_process_key:
-                add(event, 0.86 if shapes[shape] == 1 else 0.83, "python_supplement",
-                    "主机内少见的本地或临时程序，由交互 shell 启动", tactics=["TA0002"])
+                local.append(event)
+                if event.physical_id not in candidates:
+                    add(event, 0.65, "python_supplement", "交互 shell 启动少见的本地程序", tactics=["TA0002"])
 
     if correlate:
-        _correlate(events, event_by_id, candidates, ps_seeds, interactive, add)
+        for pid, peer in local_launch_peers(local).items():
+            add(event_by_id[pid], 0.83, "process_correlation", "同一账户和 shell 在一小时内启动同目录的多种少见本地程序",
+                tactics=["TA0002"], evidence=[peer])
+        _correlate(events, event_by_id, candidates, ps_seeds, interactive, {e.physical_id for e in local}, add)
     result = sorted(candidates.values(), key=lambda c: c["physical_id"])
+    for c in result:
+        event = event_by_id[c["physical_id"]]
+        c["evidence_location"] = (event.filepath, event.linenumber)
+        source = event.raw.get("SourceType")
+        c["cross_source"] = bool(source) and any(
+            linked_source != source
+            for pid in c["evidence_ids"]
+            if (linked_source := event_by_id[pid].raw.get("SourceType"))
+        )
+        if c["source"] == "artifact_correlation" and c["score"] >= threshold and _sideload_evidence(event):
+            c["tactics"] = sorted(set(c["tactics"]) | {"TA0005"})
+            c["reasons"].append("非系统目录中的同目录系统 DLL 加载（Sigma：Nasreddine Bencherchali, Nextron Systems）")
     prediction, selection = select_candidates(result, threshold=threshold, coverage=coverage)
     actions = defaultdict(list)
     for c in result:
@@ -112,9 +148,9 @@ def analyze(events: list[Event], hits: list[dict], *, correlate=True, coverage=T
             "candidates": result, "selection": selection}
 
 
-def _correlate(events, event_by_id, candidates, ps_seeds, interactive, add):
+def _correlate(events, event_by_id, candidates, ps_seeds, interactive, local_ids, add):
     index = EvidenceIndex(events)
-    _windows_artifacts(events, event_by_id, candidates, index, add)
+    windows = _windows_artifacts(events, event_by_id, candidates, index, add)
     endpoint_flows = [e for e in events if e.event_type == "network" and e.hostname and e.dst_ip]
     destinations = Counter((host(e), e.dst_ip) for e in endpoint_flows)
     for event in endpoint_flows:
@@ -141,8 +177,11 @@ def _correlate(events, event_by_id, candidates, ps_seeds, interactive, add):
             tactics=["TA0011"], action=key, evidence=[owner, tls, cert])
         add(owner, 0.90, "network_correlation", "进程身份与经 Zeek 交叉验证的异常连接一致",
             tactics=["TA0011"], evidence=[event, tls])
+        if local_ids and (ancestor := linux_tls_anchor(owner, index, local_ids)) and ancestor is not owner:
+            add(ancestor, HIGH_CONFIDENCE, "network_correlation", "少见本地程序的子进程发起已验证的异常 TLS 连接",
+                tactics=["TA0002"], evidence=[owner, event])
         for e in related:
-            add(e, 0.83 if e is tls else 0.77, "network_correlation", "Zeek 同连接 UID 或证书 FUID 引用",
+            add(e, HIGH_CONFIDENCE, "network_correlation", "Zeek 同连接 UID 或证书 FUID 引用",
                 tactics=["TA0011"], action=key + ":zeek", evidence=[event, tls, cert])
 
     children = defaultdict(list)
@@ -157,18 +196,22 @@ def _correlate(events, event_by_id, candidates, ps_seeds, interactive, add):
         if seed.event_type != "process" or start is None:
             continue
         action = c["action_id"]
-        if identity := process_identity(seed):
+        linux = image(seed.raw.get("Image")).startswith("/")
+        if not linux and (identity := process_identity(seed)):
             later = [(t, e) for e in index.process[identity] if e is not seed
                      and e.event_type in ("process", "process_exit") and (t := timestamp(e)) is not None and t > start]
             _, end = min(later, default=(None, None), key=lambda item: (item[0], item[1].physical_id))
             if end and end.event_type != "process_exit":
                 end = None
             if end:
-                end_action = f"{action}:exit" if not image(seed.raw.get("Image")).startswith("/") else action
-                add(end, 0.79, "process_correlation", "相同进程实例的退出事件", action=end_action,
-                    tactics=c["tactics"], evidence=[seed])
-                for related in index.same_process_records(end, "process_exit"):
-                    add(related, 0.77, "process_correlation", "同主机 PID、镜像与时间的退出佐证",
+                end_action = f"{action}:exit"
+                peers = index.same_process_records(end, "process_exit")
+                matched = bool(peers) and seed.physical_id in windows
+                add(end, HIGH_CONFIDENCE if matched else 0.79, "process_correlation",
+                    "相同进程实例的退出事件", action=end_action,
+                    tactics=c["tactics"], evidence=[seed, *peers])
+                for related in peers:
+                    add(related, HIGH_CONFIDENCE if matched else 0.77, "process_correlation", "同主机 PID、镜像与时间的退出佐证",
                         action=end_action, evidence=[end, seed])
         # A login or parent is context for a confirmed seed. It does not seed expansion itself.
         login = _related_login(seed, index, start)
@@ -178,12 +221,20 @@ def _correlate(events, event_by_id, candidates, ps_seeds, interactive, add):
                 action=session_action, evidence=[seed])
             user = login.raw.get("User")
             auth_time = timestamp(login)
-            for auth in index.auth.get((host(login), user), ()):
-                if (auth.raw.get("SourceType") == "syslog" and auth.raw.get("SessionType") == "open"
-                        and (t := timestamp(auth)) is not None and abs(t - auth_time) <= 5):
-                    add(auth, 0.77, "session_correlation", "同主机同账户的相邻 Syslog 登录佐证",
-                        action=session_action, evidence=[login, seed])
-        if not image(seed.raw.get("Image")).startswith("/"):
+            if linux:
+                for auth in index.auth.get((host(login), user), ()):
+                    ecar, syslog = (auth, login) if login.raw.get("SourceType") == "syslog" else (login, auth)
+                    if (ecar.raw.get("SourceType") == "ecar" and ecar.raw.get("action") == "LOGIN"
+                            and ecar.raw.get("Outcome") in (None, "success")
+                            and syslog.raw.get("SourceType") == "syslog" and syslog.raw.get("SessionType") == "open"
+                            and (not syslog.raw.get("SessionId") or not ecar.raw.get("SessionId")
+                                 or str(syslog.raw["SessionId"]) == str(ecar.raw["SessionId"]))
+                            and (t := timestamp(auth)) is not None and abs(t - auth_time) <= 5):
+                        add(login, HIGH_CONFIDENCE, "session_correlation", "会话登录得到另一审计来源确认",
+                            action=session_action, evidence=[seed, auth])
+                        add(auth, HIGH_CONFIDENCE, "session_correlation", "同主机同账户的跨源登录佐证",
+                            action=session_action, evidence=[login, seed])
+        if not linux:
             continue
         child = seed
         for _ in range(3):
@@ -191,17 +242,23 @@ def _correlate(events, event_by_id, candidates, ps_seeds, interactive, add):
                 break
             key = host(child), child.parent_process_key.rsplit(":", 1)[-1].lower()
             parents = [e for e in index.process[key] if e.event_type == "process"
-                       and (t := timestamp(e)) is not None and 0 <= start - t <= 6 * 3600]
+                       and same_account(e, child) and (t := timestamp(e)) is not None
+                       and t <= timestamp(child) and start - t <= 6 * 3600]
             if len(parents) != 1:
                 break
             parent = parents[0]
-            add(parent, 0.76, "process_correlation", "可疑进程的有标识父进程", action=action, evidence=[seed])
+            add(parent, 0.76, "process_correlation", "可疑进程的有标识父进程", evidence=[seed])
             if child is seed:
                 for sibling in children[key]:
-                    if sibling is not seed and (t := timestamp(sibling)) is not None and abs(t - start) <= 120:
+                    if sibling is not seed and same_account(seed, sibling) and (t := timestamp(sibling)) is not None and abs(t - start) <= 120:
                         add(sibling, 0.76, "process_correlation", "同一 shell 的邻近少见进程",
                             tactics=["TA0002"], evidence=[seed, parent])
             child = parent
+    for c in tuple(candidates.values()):
+        if c["score"] >= MINIMUM_EVIDENCE and (end := linux_process_exit(event_by_id[c["physical_id"]], index)):
+            add(end, 0.79, "process_correlation", "同一 Linux 进程实例的退出记录",
+                action=c["action_id"] + ":exit", evidence=[event_by_id[c["physical_id"]]])
+    enrich_windows(events, event_by_id, candidates, index, windows, add)
 
 
 def _related_login(seed, index, when):
@@ -245,9 +302,13 @@ def _windows_artifacts(events, event_by_id, candidates, index, add):
         children = [e for e in index.by_parent.get(process_identity(seed), ())
                     if image(e.raw.get("Image")).rsplit("/", 1)[-1] in _INTERPRETERS
                     and (t := timestamp(e)) is not None and 0 <= t - timestamp(seed) <= 120]
-        nearby = [e for e in index.process.get(process_identity(seed), ()) if e.event_type == "module"
-                  and image(e.raw.get("FilePath")).rsplit("/", 1)[0] == image(seed.raw.get("Image")).rsplit("/", 1)[0]
-                  and index.owner(e) is seed]
+        directory = image(seed.raw.get("Image")).rsplit("/", 1)[0]
+        nearby = [
+            e for e in index.process.get(process_identity(seed), ())
+            if (e.event_type == "module" or (e.raw.get("EventID") == 7 and _sideload_evidence(e)))
+            and image(e.raw.get("FilePath") or e.raw.get("ImageLoaded")).rsplit("/", 1)[0] == directory
+            and index.owner(e) is seed
+        ]
         if children or nearby:
             confirm(seed, "下载或临时目录程序启动解释器，或加载同目录模块", children + nearby)
             for child in children:
@@ -274,11 +335,19 @@ def _windows_artifacts(events, event_by_id, candidates, index, add):
 
     for seed in tuple(windows.values()):
         action = candidates[seed.physical_id]["action_id"]
-        for event in index.same_process_records(seed, "process"):
-            add(event, 0.78, "process_correlation", "其他日志源观测到同主机同 PID 和镜像的启动", action=action,
-                tactics=["TA0002"], evidence=[seed])
         for event in index.process.get(process_identity(seed), ()):
             raw = event.raw
+            if raw.get("SourceType") == "sysmon":
+                if _sideload_evidence(event) and index.owner(event) is seed:
+                    path = image(raw.get("ImageLoaded"))
+                    add(event, 0.78, "artifact_correlation", "已获佐证进程加载同目录系统 DLL",
+                        action=f"{action}:MODULE:{path}", evidence=[seed])
+                elif (raw.get("EventID") == 11
+                      and image(seed.raw.get("Image")).rsplit("/", 1)[-1] in _INTERPRETERS
+                      and (path := image(raw.get("TargetFilename"))).endswith((".bat", ".cmd", ".ps1", ".vbs", ".js", ".wsf"))
+                      and index.owner(event) is seed):
+                    add(event, 0.77, "artifact_correlation", "已获文件关联佐证的解释器创建脚本",
+                        action=f"{action}:FILE:{path}", evidence=[seed])
             if raw.get("SourceType") == "ecar" and (raw.get("object") == "FILE" or raw.get("object") == "MODULE"):
                 path = image(raw.get("FilePath"))
                 if path and index.owner(event) is seed:
@@ -289,3 +358,14 @@ def _windows_artifacts(events, event_by_id, candidates, index, add):
                     and (t := timestamp(child)) is not None and 0 <= t - timestamp(seed) <= CORRELATION_SECONDS):
                 add(child, 0.83, "process_correlation", "已获佐证进程启动的后续解释器",
                     tactics=["TA0002"], evidence=[seed])
+                windows[child.physical_id] = child
+    for seed in windows.values():
+        peers = index.same_process_records(seed, "process")
+        if peers:
+            action = candidates[seed.physical_id]["action_id"]
+            add(seed, HIGH_CONFIDENCE, "process_correlation", "已确认进程的启动得到另一审计来源确认",
+                tactics=["TA0002"], action=action, evidence=peers)
+            for peer in peers:
+                add(peer, HIGH_CONFIDENCE, "process_correlation", "同主机同 PID、镜像和时间的进程启动",
+                    tactics=["TA0002"], action=action, evidence=[seed])
+    return set(windows)

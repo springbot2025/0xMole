@@ -1,4 +1,4 @@
-"""DataCon container entry for the offline detector."""
+"""DataCon container entry for local detection and bounded evidence review."""
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,10 +8,15 @@ import sys
 from .data_pipeline import load_scenario
 from .detection import analyze
 from .adapters.zircolite import run_zircolite
+from .agent.review import apply_reviews, review_candidates
+from .agent.reviewer import ReviewSession
 from .submission.answers import _discover_scenarios, _write_prediction, validate_prediction
 
 
 def main():
+    reviewer = ReviewSession(Path('/opt/contest/bin/mole-review'))
+    if reviewer.disabled_reason:
+        print(f'[review] {reviewer.disabled_reason}，沿用本地结果', file=sys.stderr)
     data = Path(os.environ['DATA_PATH'])
     answer = Path(os.environ['ANSWER_PATH'])
     scenarios = _discover_scenarios(data)
@@ -22,7 +27,7 @@ def main():
     done.unlink(missing_ok=True)
     workspace = Path('/tmp/0xmole')
     workspace.mkdir(parents=True, exist_ok=True)
-    deadline = monotonic() + 55 * 60
+    deadline = reviewer.started + 55 * 60
     failures = 0
     for position, (name, index, _) in enumerate(scenarios, start=1):
         started = monotonic()
@@ -30,22 +35,43 @@ def main():
             with TemporaryDirectory(prefix='scene-', dir=workspace) as temporary:
                 work = Path(temporary)
                 events = load_scenario(index.parent)
-                remaining = int(deadline - monotonic()) - 30 * (len(scenarios) - position)
+                loaded = monotonic()
+                reserve = 45 * (len(scenarios) - position)
+                remaining = int(deadline - loaded) - reserve
                 if remaining > 0:
                     hits, engine = run_zircolite(events, work, timeout=min(180, remaining))
                 else:
                     hits, engine = [], {'status': 'skipped', 'reason': 'Time reserved for output and remaining scenarios'}
                 if engine['status'] != 'used':
                     print(f"[runner] {name}: {engine['reason']}", file=sys.stderr)
-                prediction = analyze(events, hits)['prediction']
+                matched = monotonic()
+                analysis = analyze(events, hits)
+                detected = monotonic()
+                if not reviewer.disabled_reason and min(reviewer.started + 50 * 60, deadline - reserve) - detected >= 20:
+                    reviews, info = reviewer.review(review_candidates(events, analysis), 'live')
+                    if reviews:
+                        analysis = apply_reviews(analysis, reviews)
+                    print(f"[review] {name}: {info['status']}, accounted_yuan={info['accounted_yuan']:.6f}, "
+                          f"elapsed={monotonic()-detected:.2f}s", file=sys.stderr)
+                prediction = analysis['prediction']
                 validate_prediction(prediction)
                 _write_prediction(answer / name / 'predict.json', prediction)
-                print(f"[runner] {name}: {len(events)} records, {len(hits)} rule hits, {monotonic()-started:.2f}s, engine={engine['status']}", file=sys.stderr)
+                print(
+                    f"[runner] {name}: {len(events)} records, {len(hits)} rule hits, "
+                    f"load={loaded-started:.2f}s, engine={engine['status']}:{matched-loaded:.2f}s, "
+                    f"detect={detected-matched:.2f}s, total={monotonic()-started:.2f}s",
+                    file=sys.stderr,
+                )
                 del events
         except Exception as error:
             failures += 1
             print(f'[runner] {name}: {type(error).__name__}: {error}', file=sys.stderr)
             _write_prediction(answer / name / 'predict.json', {'ta_physical_ids': {}, 'physical_id_set': []})
+    print(f"[runner] scenes={len(scenarios)}, failed={failures}, review_attempts={reviewer.live_attempts}, "
+          f"usage_reports={reviewer.usage_reports}, reported_input_tokens={reviewer.input_tokens}, "
+          f"reported_output_tokens={reviewer.output_tokens}, "
+          f"accounted_yuan={reviewer.accounted_yuan:.6f}, elapsed={monotonic()-reviewer.started:.2f}s",
+          file=sys.stderr)
     done.touch()
     return bool(failures)
 

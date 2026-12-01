@@ -155,6 +155,28 @@ def _event(physical_id: str, filepath: str, line: int, original: dict) -> Event:
                  kind, _text(fields.get("CommandLine")), _text(fields.get("DestinationIp")), fields)
 
 
+_REVIEW_FIELDS = (
+    "EventID", "object", "action", "ImageLoaded", "FilePath", "TargetFilename",
+    "Image", "SourceImage", "TargetImage", "GrantedAccess", "ParentImage",
+    "CommandLine", "Message", "Request", "ProcessId", "ParentProcessId",
+    "SourceIp", "SourcePort", "DestinationIp", "DestinationPort", "Protocol",
+    "User", "SessionId", "LogonId", "Computer",
+)
+
+
+def event_review_summary(event: Event) -> str:
+    """Format bounded review context from normalized fields, with evidence first."""
+    fields = event.raw
+    source = fields.get("SourceType") or Path(event.filepath).suffix.lstrip(".") or "unknown"
+    parts = [f"source={source}", f"type={event.event_type}"]
+    for field in _REVIEW_FIELDS:
+        value = fields.get(field)
+        if value is not None and value != "":
+            excerpt = str(value).encode("utf-8", errors="replace")[:140].decode("utf-8", errors="ignore")
+            parts.append(f"{field}={excerpt}")
+    return " | ".join(parts).encode("utf-8", errors="replace")[:450].decode("utf-8", errors="ignore")
+
+
 def _references(event: Event):
     fields, host = event.raw, event.hostname
     for kind, value in (("parent_process", event.parent_process_key), ("user", fields.get("User")),

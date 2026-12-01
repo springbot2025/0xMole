@@ -1,6 +1,6 @@
 # 参赛者初始 Docker 工程
 
-本工程是 0xMole 的比赛运行入口。Python 负责读取、检测、关联及输出，Zircolite 执行镜像内置规则。Go/Eino 复核二进制随镜像构建，容器入口默认运行本地检测。
+本工程是 0xMole 的比赛运行入口。Python 负责读取、检测、关联及输出，Zircolite 执行镜像内置规则。容器先完成本地检测，再将符合条件的候选交给 Go/Eino 复核。
 
 ## 1 你需要提交什么
 
@@ -247,6 +247,10 @@ docker save -o 0xmole_v1.tar 0xmole:v1
 在平台题目页的提交框上传 tar 文件。
 
 ## 10 模型调用
+
+确认目标网关对完整输入和计费输出分别执行 8,000 / 2,000 token 上限后，在构建命令中添加 `--build-arg MOLE_VERIFIED_TOKEN_LIMITS=1`，或在测试容器运行时设置同名环境变量。默认值为 0，使用本地预测。平台在运行时注入模型名单、地址和密钥。
+
+每场最多六条中置信候选组成一个请求。Go/Eino 组装候选和关联日志摘要、请求一次网关、解析结构化结果。支持或排除必须引用该候选自身的物理 ID。有效复核回到同一候选选择器。stderr 汇总复核尝试次数、有效用量报告数、已报告 token 和全局费用账本。
 
 模型服务为 OpenAI 兼容接口。平台注入 `OPENAI_MODEL`，值为 JSON 数组字符串，例如 `["deepseek-v4.1-flash","deepseek-v4-pro","glm-5.3-flash","glm-5.3","hy4","hy4-flash"]`。使用 `json.loads` 解析，不要用 `.split(",")`。
 

@@ -7,13 +7,19 @@ HIGH_CONFIDENCE = 0.90
 MINIMUM_EVIDENCE = 0.75
 CORRELATION_SECONDS = 600
 
+
+def _tactic_rank(candidate):
+    return (-candidate["score"], not candidate.get("cross_source", False),
+            candidate.get("evidence_location", ()), candidate["physical_id"])
+
+
 def select_candidates(candidates, *, threshold, coverage):
     ranked = sorted(candidates, key=lambda c: (-c["score"], c["physical_id"]))
     mandatory = [c for c in ranked if c["score"] >= HIGH_CONFIDENCE]
     selected = {c["physical_id"] for c in mandatory}
     covered = {c["action_id"] for c in mandatory}
     additional = []
-    tactics = defaultdict(list)
+    tactic_candidates = defaultdict(list)
     for c in ranked:
         pid = c["physical_id"]
         eligible = pid in selected or (c["score"] >= threshold and not c.get("review_excluded"))
@@ -24,11 +30,12 @@ def select_candidates(candidates, *, threshold, coverage):
             covered.add(c["action_id"])
             additional.append(pid)
         for tactic in c["tactics"]:
-            if len(tactics[tactic]) < 3:
-                tactics[tactic].append(pid)
+            tactic_candidates[tactic].append(c)
     for c in candidates:
         c["selected"] = c["physical_id"] in selected
-    return {"ta_physical_ids": dict(sorted(tactics.items())), "physical_id_set": sorted(selected)}, {
+    tactics = {tactic: [c["physical_id"] for c in sorted(evidence, key=_tactic_rank)[:3]]
+               for tactic, evidence in sorted(tactic_candidates.items())}
+    return {"ta_physical_ids": tactics, "physical_id_set": sorted(selected)}, {
         "mandatory_ids": sorted(c["physical_id"] for c in mandatory), "greedy_ids": additional,
         "rejected_ids": sorted(c["physical_id"] for c in candidates if not c["selected"]),
         "covered_action_ids": sorted(covered),
