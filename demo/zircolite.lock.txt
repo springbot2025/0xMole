@@ -1,0 +1,40 @@
+# Real Zircolite v4.0.1 dependencies, verified on Python 3.14.4 / Linux x86_64.
+# Source commit: ebfc85bb5fdff500081ce693760a7a5f9b46b609
+# Source is installed separately by setup_zircolite.sh; no machine-specific file URLs.
+brotli==1.2.1
+certifi==2026.11.20
+chardet==5.2.0
+charset-normalizer==3.5.3
+evtx==0.15.0
+idna==3.20
+ijson==3.6.0
+inflate64==1.0.4
+Jinja2==3.1.6
+lxml==6.2.1
+markdown-it-py==4.3.0
+MarkupSafe==3.0.4
+mdurl==0.1.2
+multivolumefile==0.2.3
+orjson==3.13.0
+packaging==24.2
+psutil==7.2.2
+py7zr==1.1.4
+pyahocorasick==2.3.1
+pybcj==1.0.8
+pycryptodomex==3.24.2
+Pygments==2.21.0
+pyparsing==3.3.3
+pyppmd==1.3.1
+pyroaring==1.2.0
+pySigma==0.11.23
+pySigma-backend-sqlite==0.2.0
+pysigma-pipeline-sysmon==1.0.4
+pysigma-pipeline-windows==1.2.0
+PyYAML==6.0.4
+requests==2.34.2
+RestrictedPython==9.0
+rich==15.0.0
+rich-argparse==1.8.0
+texttable==1.7.4
+urllib3==2.8.0
+xxhash==4.1.0

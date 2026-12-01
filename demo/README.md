@@ -25,7 +25,7 @@ python3 -m demo --review mock
 
 ## 输入与预期输出
 
-`demo/sample/SYNTHETIC/` 包含 `Label_Index.json` 和八条 JSONL；本 demo 只实现索引 JSONL，不声称已支持比赛全部格式。
+`demo/sample/SYNTHETIC/` 包含 `Label_Index.json` 和八条 JSONL。真实附件读取直接复用官方 runner 的记录定位函数，增加少量字段适配，已覆盖本次 A1 使用的 JSONL、Windows XML 和文本；不代表已实现所有来源的攻击检测。
 
 | ID 后三位 | 合成内容 | 演示结果 |
 | --- | --- | --- |
@@ -57,26 +57,45 @@ demo/output/
 │   ├── SYNTHETIC/predict.json  # 严格两个顶层字段，ID 校验通过
 │   └── done.txt                # 全场景成功后创建的零字节标志
 └── diagnostics/SYNTHETIC/
-    ├── analysis.json           # 规则、关联、选择、排除、模型状态与简短依据
+    ├── analysis.json           # 总量、来源统计、采样记录、规则与选择依据
     └── events.sqlite           # 原始 ID、文件、行号、原文与实体索引
 ```
 
 终端的“依据”是可检查的规则和证据摘要，不包含模型内部推理。模拟模型不会新增检测结论。
 
+## A1 附件基线测试
+
+从仓库根执行，规则与阈值保持不变，模型关闭。`--limit` 只限制展示样例，不限制分析记录数；完整原文保留在 SQLite，不在报告中重复复制几十万条记录。
+
+```bash
+A1_DIR=4f8a38734d7af17dd51d910975e83d19_913717428650687608_m/train/A1
+python3 -m demo --input "$A1_DIR" --output demo/output/a1 \
+  --zircolite required --engine-timeout 180 --review off --limit 8
+python3 -m demo.evaluate --gold "$A1_DIR/Label.json" \
+  --prediction demo/output/a1/answers/A1/predict.json \
+  --index "$A1_DIR/Label_Index.json" --output demo/output/a1/evaluation.json
+```
+
+读取层复用附件官方 `_iter_index`、`_resolve_data_path`、`_record_at`，按文件释放缓存；XML 字段使用标准库 ElementTree 提取，ECar/Zeek 只做所需的短映射。离线评估直接调用官方 `score_submission`，标签不会进入推理程序；报告记录评分器和规则的 SHA256。
+
+2026-12-01 实测基线：A1 全部 409,495 条记录约 29.3 秒处理完成，峰值内存约 1.01 GiB，模型费用为零。提交 30 条、命中 0 条、漏报 21 条，步骤覆盖 0/6，官方总分 0/100。21 条真值均可从 SQLite 回溯：15 条 ECar、2 条 Syslog、4 条 Zeek；没有记录同时满足当前两条 PowerShell 规则的镜像和命令特征。本次只验证读取与执行链路，没有用标签调整规则，不能据此声称已经具备 A1 检测能力。
+
+运行产物在 `demo/output/a1/`：`evaluation.json` 为官方评分，`error_analysis.json` 为离线错例诊断，`trace.txt` 为实际执行轨迹，`resources.txt` 为耗时和内存记录。
+
 ## 真实主检测与故障降级
 
 规则位于 `demo/rules/demo_sigma.yml`；`demo_zircolite.json` 为对应的两条预编译 SQL 演示规则，交给真正的 Zircolite 执行。它不是通用 Sigma 编译器。
 
-可使用已安装 Zircolite 的完整命令前缀：
+已在本机验证真实 Zircolite 4.0.1。其他环境首次安装时执行安装脚本，仅使用被忽略的 `demo/.tools/`，固定源码 commit 和依赖：
 
 ```bash
-export ZIRCOLITE_CMD='/absolute/path/to/python /absolute/path/to/zircolite.py'
+sh demo/setup_zircolite.sh
 python3 -m demo --zircolite required --review mock
 ```
 
 `required` 模式只有真实引擎成功才继续，避免把降级结果当成主引擎结果。默认 `auto` 模式允许失败降级；`--zircolite off` 明确演示 Python 检测。
 
-适配器传入规范化 JSONL，保留 `mole_physical_id` 回连；参数与返回匹配真实 CLI。日志和错误来自本地引擎，不把它当作用户指令执行。
+适配器自动发现本地安装，传入规范化 JSONL，使用 `molephysicalid` 回连原始 ID（Zircolite 会移除字段名下划线）；参数与返回已由真实 CLI 验证。原始数据不改写。
 
 ## 接入真实模型
 
@@ -108,4 +127,4 @@ go vet ./...
 - B：`demo/detection.py`、演示 Sigma / SQL 规则。
 - C：`demo/__main__.py`、`demo/reviewer.py`、`go_review/`。
 
-主检测与编排参考：[Zircolite 官方项目](https://github.com/wagga40/Zircolite)、[Eino 官方 Chain 接口](https://github.com/cloudwego/eino/blob/v0.9.23/compose/chain.go)。当前未接入缺失的官方 runner、完整训练集评分或最终 Docker 打包；本 demo 用独立入口演示相同的预测字段与证据约束。
+主检测与编排参考：[Zircolite 官方项目](https://github.com/wagga40/Zircolite)、[Eino 官方 Chain 接口](https://github.com/cloudwego/eino/blob/v0.9.23/compose/chain.go)。本 demo 保留独立入口，复用附件官方读取与评分代码；完整训练集交叉验证和最终 Docker 提交尚未实现。

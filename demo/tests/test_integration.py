@@ -45,6 +45,18 @@ class IntegrationTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(marker.exists())
 
+    def test_trace_limit_does_not_limit_analyzed_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run([sys.executable, "-m", "demo", "--output", tmp,
+                                     "--zircolite", "off", "--limit", "1"],
+                                    cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((Path(tmp) / "diagnostics/SYNTHETIC/analysis.json").read_text())
+            self.assertEqual(report["event_count"], 8)
+            self.assertEqual(len(report["events"]), 1)
+            self.assertTrue(report["events_truncated"])
+            self.assertEqual(len(report["prediction"]["physical_id_set"]), 4)
+
     def test_unknown_output_id_rejected(self):
         with self.assertRaises(ValueError):
             validate_prediction({"ta_physical_ids": {}, "physical_id_set": ["invented"]}, {"real"})

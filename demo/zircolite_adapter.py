@@ -13,7 +13,7 @@ from .models import Event
 
 
 def run_zircolite(
-    events: list[Event], work_dir: Path, command: list[str] | None = None,
+    events: list[Event], work_dir: Path, command: list[str] | None = None, timeout: int = 30,
 ) -> tuple[list[dict], dict]:
     if command is None:
         configured = os.environ.get("ZIRCOLITE_CMD", "")
@@ -32,18 +32,20 @@ def run_zircolite(
     input_file = work_dir / "zircolite-input.jsonl"
     output_file = work_dir / "zircolite-detections.json"
     rules = Path(__file__).resolve().parent / "rules" / "demo_zircolite.json"
-    # The ID is carried alongside the original flat Windows fields and returned by SELECT *.
-    normalized = []
-    for event in events:
-        normalized.append({**event.raw, "mole_physical_id": event.physical_id})
-    input_file.write_text("".join(json.dumps(row) + "\n" for row in normalized), encoding="utf-8")
+    # Zircolite strips underscores from field names; keep the private ID key alphanumeric.
+    with input_file.open("w", encoding="utf-8") as stream:
+        for event in events:
+            row = {key: value for key, value in event.raw.items()
+                   if key != "raw_text" and isinstance(value, (str, int, float, bool, type(None)))}
+            row["molephysicalid"] = event.physical_id
+            stream.write(json.dumps(row) + "\n")
     # Never reuse an old detection file after an unsuccessful external run.
     output_file.unlink(missing_ok=True)
     invocation = [*command, "--events", str(input_file), "--jsononly", "--ruleset", str(rules),
                   "--outfile", str(output_file), "--no-event-filter", "--quiet"]
     try:
         completed = subprocess.run(invocation, cwd=work_dir, capture_output=True, text=True,
-                                   timeout=30, check=False)
+                                   timeout=timeout, check=False)
         if completed.returncode:
             raise ValueError(f"Zircolite exited with status {completed.returncode}: "
                              f"{(completed.stderr or completed.stdout)[-600:]}")
@@ -55,7 +57,7 @@ def run_zircolite(
             if not isinstance(result, dict) or not isinstance(result.get("matches"), list):
                 raise ValueError("invalid Zircolite rule result")
             for match in result["matches"]:
-                physical_id = match.get("mole_physical_id") if isinstance(match, dict) else None
+                physical_id = match.get("molephysicalid") if isinstance(match, dict) else None
                 rule_id = result.get("id", "")
                 tags = result.get("tags", [])
                 tactics = ["TA0002"] if "attack.execution" in tags else []

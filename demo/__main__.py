@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import asdict
+from itertools import islice
 import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 
 from .data_pipeline import load_scenario
 from .detection import analyze, apply_reviews
@@ -46,16 +49,18 @@ def run(args) -> dict:
     reviewer = ReviewSession(args.reviewer.resolve())
     reports = []
     for scenario in scenarios:
+        started = time.monotonic()
         print(f"\n[场景] {scenario.name}")
         events = load_scenario(scenario, output / "diagnostics" / scenario.name / "events.sqlite")
+        load_seconds = time.monotonic() - started
         print(f"[读取] {len(events)} 条记录，已保留原始 ID / 文件 / 行号，写入 SQLite")
-        for e in events:
+        for e in events[:args.limit]:
             print(f"  {e.physical_id} | {e.event_type} | {e.hostname} | {e.filepath}:{e.linenumber}")
         with tempfile.TemporaryDirectory(prefix="0xmole-demo-") as work:
             if args.zircolite == "off":
                 hits, engine = [], {"status": "disabled", "engine": "zircolite", "reason": "用户选择关闭，运行 Python 补充检测"}
             else:
-                hits, engine = run_zircolite(events, Path(work))
+                hits, engine = run_zircolite(events, Path(work), timeout=args.engine_timeout)
         print(f"[主检测] Zircolite: {engine['status']}，命中 {len(hits)} 条")
         if engine.get("reason"):
             print(f"  {engine['reason']}")
@@ -63,7 +68,7 @@ def run(args) -> dict:
             raise RuntimeError("Zircolite is required but did not run successfully")
         analysis = analyze(events, hits)
         print(f"[候选与关联] {len(analysis['candidates'])} 条候选，{len(analysis['actions'])} 个 Action")
-        for c in analysis["candidates"]:
+        for c in analysis["candidates"][:args.limit]:
             print(f"  {c['physical_id']} | {c['source']} | score={c['score']:.2f}")
             for reason in c["reasons"]:
                 print(f"    依据：{reason}")
@@ -78,34 +83,38 @@ def run(args) -> dict:
         for r in reviews:
             print(f"  {r['candidate_id']} | {r['decision']} | 简短依据：{r['reason']}")
         selection = analysis["selection"]
-        print(f"[选择] 高置信必选：{', '.join(selection['mandatory_ids']) or '无'}")
-        print(f"[选择] 新增 Action 覆盖：{', '.join(selection['greedy_ids']) or '无'}")
+        for label, ids in (("高置信必选", selection["mandatory_ids"]), ("新增 Action 覆盖", selection["greedy_ids"])):
+            print(f"[选择] {label}：{len(ids)} 条，样例：{', '.join(ids[:args.limit]) or '无'}")
         selected = set(analysis["prediction"]["physical_id_set"])
         candidate_by_id = {c["physical_id"]: c for c in analysis["candidates"]}
         exclusions = []
-        for event in events:
-            if event.physical_id not in selected:
-                candidate = candidate_by_id.get(event.physical_id)
-                if candidate is not None:
-                    reason = "未通过复核或最低证据 / 新增 Action 覆盖条件"
-                elif event.event_type == "network":
-                    reason = "未在限定时间内关联到同主机、同强进程标识的高置信进程种子"
-                else:
-                    reason = "未命中本演示的两条可疑 PowerShell 行为规则"
-                exclusions.append({"physical_id": event.physical_id, "reason": reason})
-                print(f"[排除] {event.physical_id}：{reason}；不代表已证明正常")
+        for event in islice((e for e in events if e.physical_id not in selected), args.limit):
+            candidate = candidate_by_id.get(event.physical_id)
+            if candidate is not None:
+                reason = "未通过复核或最低证据 / 新增 Action 覆盖条件"
+            elif event.event_type == "network":
+                reason = "未在限定时间内关联到同主机、同强进程标识的高置信进程种子"
+            else:
+                reason = "未命中本演示的两条可疑 PowerShell 行为规则"
+            exclusions.append({"physical_id": event.physical_id, "reason": reason})
+            print(f"[排除] {event.physical_id}：{reason}；不代表已证明正常")
         validate_prediction(analysis["prediction"], set(by_id))
         for tactic, ids in analysis["prediction"]["ta_physical_ids"].items():
             print(f"[TA 排序] {tactic} → {', '.join(ids)}")
         target = output / "answers" / scenario.name / "predict.json"
         write_json(target, analysis["prediction"])
-        report = {"scenario": scenario.name, "scope": "synthetic_demo_not_contest_score",
-                  "events": [asdict(e) for e in events], "engine": engine,
+        report = {"scenario": scenario.name, "scope": "baseline_inference_without_labels",
+                  "event_count": len(events), "source_counts": dict(Counter(e.filepath for e in events)),
+                  "events": [asdict(e) for e in events[:args.limit]], "events_truncated": len(events) > args.limit,
+                  "excluded_count": len(events) - len(selected), "load_seconds": round(load_seconds, 3),
+                  "elapsed_seconds": round(time.monotonic() - started, 3), "engine": engine,
                   "review": review_info, "reviews": reviews, "exclusions": exclusions, **analysis}
         write_json(output / "diagnostics" / scenario.name / "analysis.json", report)
         reports.append(report)
         print(f"[输出] {target}")
-        print(json.dumps(analysis["prediction"], ensure_ascii=False, indent=2))
+        if len(selected) <= args.limit:
+            print(json.dumps(analysis["prediction"], ensure_ascii=False, indent=2))
+        print(f"[摘要] 读取 {len(events)} 条、选中 {len(selected)} 条、未入选 {len(events)-len(selected)} 条；耗时 {report['elapsed_seconds']:.1f}s")
     done.parent.mkdir(parents=True, exist_ok=True)
     done.write_text("", encoding="utf-8")
     print(f"\n[完成] {len(reports)} 个场景已校验，完成标志：{done}")
@@ -119,6 +128,8 @@ def main() -> int:
     parser.add_argument("--zircolite", choices=("auto", "required", "off"), default="auto")
     parser.add_argument("--review", choices=("off", "mock", "live"), default="off")
     parser.add_argument("--reviewer", type=Path, default=ROOT / "go_review/bin/mole-review")
+    parser.add_argument("--limit", type=int, default=8, help="控制台和报告的记录样例数；完整证据在 SQLite")
+    parser.add_argument("--engine-timeout", type=int, default=30, help="Zircolite 单场超时秒数")
     try:
         run(parser.parse_args())
         return 0
