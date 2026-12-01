@@ -1,0 +1,52 @@
+[
+  {
+    "title": "Demo PowerShell EncodedCommand",
+    "id": "4e450602-542e-409c-a71c-4ddde7103011",
+    "status": "experimental",
+    "description": "Synthetic demo rule; match is suspicious evidence, not proof of maliciousness.",
+    "author": "0xMole demo",
+    "tags": [
+      "attack.execution",
+      "attack.t1059.001"
+    ],
+    "falsepositives": [
+      "Legitimate scripted administration"
+    ],
+    "level": "high",
+    "rule": [
+      "SELECT * FROM logs WHERE EventID=1 AND (lower(Image) LIKE '%powershell.exe' OR lower(Image) LIKE '%pwsh.exe') AND lower(CommandLine) LIKE '%-encodedcommand%'"
+    ],
+    "filename": "demo_sigma.yml",
+    "channel": [
+      "Microsoft-Windows-Sysmon/Operational"
+    ],
+    "eventid": [
+      1
+    ]
+  },
+  {
+    "title": "Demo PowerShell DownloadString",
+    "id": "4e450602-542e-409c-a71c-4ddde7103012",
+    "status": "experimental",
+    "description": "Synthetic demo rule; match is suspicious evidence, not proof of maliciousness.",
+    "author": "0xMole demo",
+    "tags": [
+      "attack.execution",
+      "attack.t1059.001"
+    ],
+    "falsepositives": [
+      "Legitimate scripted administration"
+    ],
+    "level": "high",
+    "rule": [
+      "SELECT * FROM logs WHERE EventID=1 AND (lower(Image) LIKE '%powershell.exe' OR lower(Image) LIKE '%pwsh.exe') AND lower(CommandLine) LIKE '%downloadstring(%'"
+    ],
+    "filename": "demo_sigma.yml",
+    "channel": [
+      "Microsoft-Windows-Sysmon/Operational"
+    ],
+    "eventid": [
+      1
+    ]
+  }
+]

@@ -1,0 +1,34 @@
+{
+  "pr-demo-001": {
+    "filepath": "data/demo-host.example.invalid/events.jsonl",
+    "linenumber": 1
+  },
+  "pr-demo-002": {
+    "filepath": "data/demo-host.example.invalid/events.jsonl",
+    "linenumber": 2
+  },
+  "pr-demo-003": {
+    "filepath": "data/demo-host.example.invalid/events.jsonl",
+    "linenumber": 3
+  },
+  "pr-demo-004": {
+    "filepath": "data/demo-host.example.invalid/events.jsonl",
+    "linenumber": 4
+  },
+  "pr-demo-005": {
+    "filepath": "data/demo-host.example.invalid/events.jsonl",
+    "linenumber": 5
+  },
+  "pr-demo-006": {
+    "filepath": "data/demo-host.example.invalid/events.jsonl",
+    "linenumber": 6
+  },
+  "pr-demo-007": {
+    "filepath": "data/demo-host.example.invalid/events.jsonl",
+    "linenumber": 7
+  },
+  "pr-demo-008": {
+    "filepath": "data/demo-host.example.invalid/events.jsonl",
+    "linenumber": 8
+  }
+}

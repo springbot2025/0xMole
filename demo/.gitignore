@@ -1,0 +1,4 @@
+output/
+__pycache__/
+tests/__pycache__/
+.tools/
