@@ -1,0 +1,296 @@
+"""Official record positioning, minimal field mapping, and a SQLite evidence store."""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import sys
+import xml.etree.ElementTree as ET
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+
+from ..domain import Event
+from . import official_reader
+
+
+_PAM_ACCOUNT = re.compile(r"session (?:opened|closed) for user ([^\s(]+)")
+_LOGIN_SESSION = re.compile(r"New session (\S+) of user (\S+?)\.?$")
+_WEB_ACCESS = re.compile(r'^(\S+) \S+ (\S+) \[([^\]]+)\] "([^\"]*)" (\d{3})')
+
+
+def _timestamp(value) -> str | None:
+    try:
+        if isinstance(value, (int, float)):
+            stamp = datetime.fromtimestamp(value, timezone.utc)
+        elif isinstance(value, str):
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        else:
+            return None
+        return stamp.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z") if stamp.tzinfo else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _text(value) -> str | None:
+    return value if isinstance(value, str) and value not in ("", "-") else None
+
+
+def _identifier(value) -> str | None:
+    if isinstance(value, int):
+        return str(value) if value > 0 else None
+    value = _text(value)
+    if value is None or value in ("0", "0x0", "{00000000-0000-0000-0000-000000000000}",
+                                  "00000000-0000-0000-0000-000000000000"):
+        return None
+    return value
+
+
+def _fields(record: dict, location: str) -> dict:
+    path = Path(location)
+    suffix = path.suffix or location
+    flat = {k: v for k, v in record.items()
+            if k != "raw_text" and isinstance(v, (str, int, float, bool, type(None)))}
+    if suffix == ".xml":
+        element = ET.fromstring(record["raw_text"])
+        system = element.find("{*}System")
+        data = element.find("{*}EventData")
+        if system is None or not system.findtext("{*}EventID"):
+            raise ValueError("Windows event has no System/EventID")
+        flat = {child.get("Name"): child.text or "" for child in data if child.get("Name")} if data is not None else {}
+        event_id, channel = int(system.findtext("{*}EventID")), system.findtext("{*}Channel")
+        flat.update(EventID=event_id, Computer=system.findtext("{*}Computer"), Channel=channel,
+                    SourceType="sysmon" if "sysmon" in (channel or "").lower() else "windows_security")
+        created = system.find("{*}TimeCreated")
+        flat["UtcTime"] = created.get("SystemTime") if created is not None else None
+        aliases = {
+            "Image": flat.get("Image") or flat.get("NewProcessName") or flat.get("Application") or flat.get("ProcessName"),
+            "ParentImage": flat.get("ParentImage") or flat.get("ParentProcessName"),
+            "ProcessId": flat.get("NewProcessId") if event_id == 4688 else flat.get("ProcessId") or flat.get("ProcessID"),
+            "ParentProcessId": flat.get("ProcessId") if event_id == 4688 else flat.get("ParentProcessId"),
+            "User": flat.get("User") or _text(flat.get("TargetUserName")) or flat.get("SubjectUserName"),
+            "UserSid": _text(flat.get("TargetUserSid")) or flat.get("SubjectUserSid"),
+            "UserDomain": _text(flat.get("TargetDomainName")) or flat.get("SubjectDomainName"),
+            "LogonId": _identifier(flat.get("LogonId")) or _identifier(flat.get("TargetLogonId")) or flat.get("SubjectLogonId"),
+            "SourceIp": flat.get("SourceIp") or flat.get("SourceAddress") or flat.get("IpAddress"),
+            "SourcePort": flat.get("SourcePort") or flat.get("IpPort"),
+            "DestinationIp": flat.get("DestinationIp") or flat.get("DestAddress"),
+            "DestinationPort": flat.get("DestinationPort") or flat.get("DestPort"),
+        }
+        flat.update(aliases)
+    elif "timestamp_ms" in record:
+        properties = record.get("properties", {})
+        obj, action = record.get("object"), record.get("action")
+        process_create = obj == "PROCESS" and action == "CREATE"
+        process_end = obj == "PROCESS" and action == "TERMINATE"
+        flow = obj == "FLOW" and action == "CONNECT"
+        stamp = record["timestamp_ms"]
+        flat.update(SourceType="ecar", Computer=record.get("hostname"),
+                    UtcTime=_timestamp(stamp / 1000) if isinstance(stamp, (int, float)) else None,
+                    EventID=1 if process_create else 5 if process_end else 3 if flow else None,
+                    CommandLine=properties.get("command_line"), Image=properties.get("image_path"),
+                    ParentImage=properties.get("parent_image_path"),
+                    User=record.get("principal"), ProcessId=record.get("pid"), ParentProcessId=record.get("ppid"),
+                    LogonId=properties.get("logon_id"), LogonGuid=properties.get("logon_guid"),
+                    SessionId=properties.get("session_id"), SessionType=properties.get("session_type"),
+                    Outcome=properties.get("outcome"), SourceIp=properties.get("src_ip"),
+                    SourcePort=properties.get("src_port"), Protocol=properties.get("protocol"),
+                    TargetProcessGuid=properties.get("target_process_uuid"), FilePath=properties.get("file_path"),
+                    DestinationIp=properties.get("dst_ip"), DestinationPort=properties.get("dst_port"))
+        # For FLOW, objectID identifies the connection and actorID identifies its process.
+        flat["ProcessGuid"] = record.get("objectID") if process_create or process_end else record.get("actorID") if flow else None
+        flat["ParentProcessGuid"] = record.get("actorID") if process_create else None
+    elif "ts" in record:
+        flat.update(SourceType="zeek", Sensor=path.parent.as_posix(), ZeekType=path.stem,
+                    UtcTime=_timestamp(record["ts"]), Protocol=record.get("proto"),
+                    SourceIp=record.get("id.orig_h"), SourcePort=record.get("id.orig_p"),
+                    DestinationIp=record.get("id.resp_h"), DestinationPort=record.get("id.resp_p"))
+        for field in ("conn_uids", "cert_chain_fuids", "client_cert_chain_fuids", "uids", "fuids", "tx_hosts", "rx_hosts"):
+            if field in record:
+                flat[field] = record[field]
+    elif path.name == "syslog.log":
+        parts = record["raw_text"].split(maxsplit=7)
+        flat["SourceType"] = "syslog"
+        if len(parts) == 8 and re.fullmatch(r"<\d+>1", parts[0]):
+            _, stamp, host, application, pid, _, _, message = parts
+            flat.update(UtcTime=stamp, Computer=host, Application=application, ProcessId=pid, Message=message)
+            if match := _LOGIN_SESSION.search(message):
+                flat.update(SessionId=match[1], User=match[2], SessionType="open")
+            elif match := _PAM_ACCOUNT.search(message):
+                flat.update(User=match[1], SessionType="open" if "session opened" in message else "close")
+    elif path.name == "web_access.log":
+        flat.update(SourceType="web", Computer=path.parent.name)
+        if match := _WEB_ACCESS.match(record["raw_text"]):
+            flat.update(SourceIp=match[1], User=match[2], Request=match[4], StatusCode=int(match[5]),
+                        UtcTime=datetime.strptime(match[3], "%d/%b/%Y:%H:%M:%S %z").isoformat())
+    elif suffix == ".bash_history":
+        flat.update(SourceType="bash", Computer=path.parent.parent.name,
+                    User=path.stem, CommandLine=record["raw_text"])
+    return {key: value for key, value in flat.items() if value is not None}
+
+
+def _event(physical_id: str, filepath: str, line: int, original: dict) -> Event:
+    fields = _fields(original, filepath)
+    host = _text(fields.get("Computer"))
+    guid = _identifier(fields.get("ProcessGuid"))
+    parent = _identifier(fields.get("ParentProcessGuid"))
+    event_id, source = fields.get("EventID"), fields.get("SourceType")
+    kind = {1: "process", 4688: "process", 3: "network", 5156: "network",
+            5: "process_exit", 4689: "process_exit", 4624: "session", 4625: "session",
+            4634: "session", 4647: "session"}.get(event_id, "other")
+    if source == "ecar":
+        kind = {"USER_SESSION": "session", "FILE": "file", "MODULE": "module",
+                "REGISTRY": "registry", "THREAD": "thread"}.get(fields.get("object"), kind)
+        if fields.get("object") == "PROCESS" and fields.get("action") == "OPEN":
+            kind = "process_access"
+    elif source == "zeek":
+        kind = {"conn": "network", "ssl": "tls", "x509": "certificate", "files": "network_file"}.get(
+            fields["ZeekType"], fields["ZeekType"])
+    elif source == "syslog":
+        kind = "session" if fields.get("SessionType") else "syslog"
+    elif source in ("bash", "web"):
+        kind = source
+    return Event(physical_id, filepath, line, _timestamp(fields.get("UtcTime") or original.get("timestamp")),
+                 host, f"{host}:{guid}" if host and guid else None, f"{host}:{parent}" if host and parent else None,
+                 kind, _text(fields.get("CommandLine")), _text(fields.get("DestinationIp")), fields)
+
+
+def _references(event: Event):
+    fields, host = event.raw, event.hostname
+    for kind, value in (("parent_process", event.parent_process_key), ("user", fields.get("User")),
+                        ("sid", fields.get("UserSid")), ("ip", fields.get("SourceIp")), ("ip", event.dst_ip)):
+        if value := _text(value):
+            yield kind, value
+    if host:
+        for kind, field in (("session", "SessionId"), ("logon", "LogonId"), ("logon_guid", "LogonGuid")):
+            if value := _identifier(fields.get(field)):
+                yield kind, f"{host}:{value}"
+    if sensor := fields.get("Sensor"):
+        for kind, keys in (("zeek_uid", ("uid", "conn_uids", "uids")),
+                           ("zeek_fuid", ("fuid", "cert_chain_fuids", "client_cert_chain_fuids", "fuids"))):
+            for key in keys:
+                values = fields.get(key, ())
+                for value in (values,) if isinstance(values, str) else values or ():
+                    if _text(value):
+                        yield kind, f"{sensor}:{value}"
+        if fields["ZeekType"] in ("x509", "pe") and (value := _text(fields.get("id"))):
+            yield "zeek_fuid", f"{sensor}:{value}"
+
+
+class EventRepository:
+    """Query a single scenario database using normalized events or original evidence."""
+
+    def __init__(self, db_path: Path):
+        self.db_path = db_path
+
+    def get_evidence(self, physical_id: str) -> dict | None:
+        with closing(sqlite3.connect(self.db_path)) as db:
+            row = db.execute("SELECT event_json FROM events WHERE physical_id = ?", (physical_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def get_by_physical_id(self, physical_id: str) -> Event | None:
+        record = self.get_evidence(physical_id)
+        return _event(physical_id, record["filepath"], record["linenumber"], record["raw"]) if record else None
+
+    def search(self, *, hostname=None, process_key=None, start=None, end=None, entity=None):
+        """Filter by host, process, inclusive timestamp range, or an entity (kind, key)."""
+        clauses, params = [], []
+        for sql, value in (("hostname = ?", hostname), ("process_key = ?", process_key),
+                           ("timestamp >= ?", start), ("timestamp <= ?", end)):
+            if value is not None:
+                clauses.append(sql)
+                params.append(value)
+        if entity is not None:
+            clauses.append("physical_id IN (SELECT physical_id FROM event_entities WHERE kind = ? AND value = ?)")
+            params.extend(entity)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with closing(sqlite3.connect(self.db_path)) as db:
+            for pid, path, line, payload in db.execute(
+                "SELECT physical_id, filepath, linenumber, event_json FROM events" + where +
+                " ORDER BY timestamp, physical_id", params
+            ):
+                yield _event(pid, path, line, json.loads(payload)["raw"])
+
+    def evidence_ids_at(self, filepath: str, linenumber: int) -> list[str]:
+        """Return all indexed IDs for one physical location, including duplicate references."""
+        with closing(sqlite3.connect(self.db_path)) as db:
+            return [row[0] for row in db.execute(
+                "SELECT physical_id FROM events WHERE filepath = ? AND linenumber = ? ORDER BY physical_id",
+                (filepath, linenumber))]
+
+
+def load_scenario(path: Path, db_path: Path | None = None) -> list[Event]:
+    """Load events using the official reader and store evidence when a database is requested."""
+    path = Path(path).resolve()
+    grouped = {}
+    for physical_id, entry in official_reader._iter_index(path / "Label_Index.json"):
+        grouped.setdefault(entry["filepath"], []).append((physical_id, entry["linenumber"]))
+    errors = []
+
+    def read_events():
+        for filepath, entries in grouped.items():
+            target = official_reader._resolve_data_path({"filepath": filepath}, path / "data")
+            suffix = target.suffix.lower()
+            if suffix not in {".json", ".jsonl", ".xml", ".log", ".bash_history"}:
+                raise ValueError(f"unsupported log format: {filepath}")
+            cache = {}  # Official whole-file caches are released at the next file.
+            for physical_id, line in entries:
+                if line < 1:
+                    raise ValueError(f"invalid 1-based linenumber: {physical_id}")
+                try:
+                    original = official_reader._record_at(target, line, cache)
+                    if suffix == ".jsonl":  # Official starter returns .jsonl records as text.
+                        original = json.loads(original["raw_text"])
+                    if not isinstance(original, dict):
+                        raise ValueError("expected a JSON object")
+                    event = _event(physical_id, filepath, line, original)
+                except (ValueError, ET.ParseError) as error:
+                    errors.append((physical_id, filepath, line, str(error)))
+                    continue
+                yield event, original
+            cache.clear()
+
+    if db_path is None:
+        events = [event for event, _ in read_events()]
+    else:
+        events = _write_evidence(Path(db_path), read_events(), errors)
+    if errors:
+        print(f"[读取] {path.name} 有 {len(errors)} 条记录无法解析", file=sys.stderr)
+        if db_path is not None:
+            print("[读取] 详情见 SQLite 的 load_errors 表", file=sys.stderr)
+        if not events:
+            raise ValueError(f"{path.name} 没有可用记录")
+    return events
+
+
+def _write_evidence(db_path, records, errors):
+    events = []
+
+    def rows():
+        for event, original in records:
+            events.append(event)
+            payload = json.dumps({**vars(event), "raw": original}, ensure_ascii=False)
+            yield (event.physical_id, event.filepath, event.linenumber, event.timestamp,
+                   event.hostname, event.process_key, event.event_type, payload)
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS events "
+                           "(physical_id TEXT PRIMARY KEY, filepath TEXT NOT NULL, "
+                           "linenumber INTEGER NOT NULL, timestamp TEXT, hostname TEXT, "
+                           "process_key TEXT, event_type TEXT NOT NULL, event_json TEXT NOT NULL)")
+        connection.execute("CREATE TABLE IF NOT EXISTS event_entities "
+                           "(kind TEXT, value TEXT, physical_id TEXT, PRIMARY KEY (kind, value, physical_id)) WITHOUT ROWID")
+        connection.execute("CREATE TABLE IF NOT EXISTS load_errors "
+                           "(physical_id TEXT PRIMARY KEY, filepath TEXT, linenumber INTEGER, reason TEXT)")
+        connection.execute("DELETE FROM events")
+        connection.execute("DELETE FROM event_entities")
+        connection.execute("DELETE FROM load_errors")
+        connection.executemany("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows())
+        connection.executemany("INSERT OR IGNORE INTO event_entities VALUES (?, ?, ?)",
+                               ((kind, key, event.physical_id) for event in events for kind, key in _references(event)))
+        connection.executemany("INSERT INTO load_errors VALUES (?, ?, ?, ?)", errors)
+        for name, columns in (("process", "process_key"), ("time", "timestamp"),
+                              ("host", "hostname, timestamp"), ("location", "filepath, linenumber")):
+            connection.execute(f"CREATE INDEX IF NOT EXISTS event_{name} ON events({columns})")
+    return events

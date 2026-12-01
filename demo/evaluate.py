@@ -14,11 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @cache
 def official_scorer():
-    candidates = [ROOT / base / "scoring/score_predictions_v2.py" for base in (
-        "参赛者初始Docker", "参赛者初始Docker/参赛者初始Docker")]
-    path = next((p for p in candidates if p.is_file()), None)
-    if path is None:
-        raise FileNotFoundError("官方 score_predictions_v2.py 缺失，不能声称官方评分")
+    path = ROOT / "参赛者初始Docker/scoring/score_predictions_v2.py"
     spec = importlib.util.spec_from_file_location("mole_official_scorer", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -41,7 +37,8 @@ def evaluate_documents(gold: dict, prediction: dict, index: dict | None = None) 
         index_checked=index is not None,
         unknown_prediction_ids=sorted(ids.difference(index)) if index is not None else None,
         rule_sha256={str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
-                     for p in [ROOT / "demo/detection.py", *sorted((ROOT / "demo/rules").glob("*"))]
+                     for p in [ROOT / "参赛者初始Docker/submission_agent/detection/__init__.py",
+                               *sorted((ROOT / "参赛者初始Docker/submission_agent/adapters/zircolite/rules").glob("*"))]
                      if p.is_file()},
     )
     return report

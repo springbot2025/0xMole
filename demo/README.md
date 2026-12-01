@@ -63,7 +63,9 @@ demo/output/
 
 终端的“依据”是可检查的规则和证据摘要，不包含模型内部推理。模拟模型不会新增检测结论。
 
-## A1 附件基线测试
+SQLite 和 Zircolite 的工作文件按场景放在 `/tmp/0xmole/` 下。本地 demo 将已关闭的 SQLite 移到 `diagnostics/`，供离线证据回溯。
+
+## A1 附件运行与评分
 
 从仓库根执行，规则与阈值保持不变，模型关闭。`--limit` 只限制展示样例，不限制分析记录数；完整原文保留在 SQLite，不在报告中重复复制几十万条记录。
 
@@ -78,13 +80,13 @@ python3 -m demo.evaluate --gold "$A1_DIR/Label.json" \
 
 读取层复用附件官方 `_iter_index`、`_resolve_data_path`、`_record_at`，按文件释放缓存；XML 字段使用标准库 ElementTree 提取，ECar/Zeek 只做所需的短映射。离线评估直接调用官方 `score_submission`，标签不会进入推理程序；报告记录评分器和规则的 SHA256。
 
-2026-12-01 实测基线：A1 全部 409,495 条记录约 29.3 秒处理完成，峰值内存约 1.01 GiB，模型费用为零。提交 30 条、命中 0 条、漏报 21 条，步骤覆盖 0/6，官方总分 0/100。21 条真值均可从 SQLite 回溯：15 条 ECar、2 条 Syslog、4 条 Zeek；没有记录同时满足当前两条 PowerShell 规则的镜像和命令特征。本次只验证读取与执行链路，没有用标签调整规则，不能据此声称已经具备 A1 检测能力。
+早期两条 PowerShell 规则的基线处理了 A1 全部 409,495 条记录，耗时约 29.3 秒，峰值内存约 1.01 GiB，模型费用为零。基线预测 30 条、命中 0 条、漏报 21 条，步骤覆盖 0/6，总分 0/100。21 条真值均可从 SQLite 回溯，其中 ECar 15 条、Syslog 2 条、Zeek 4 条。
 
 运行产物在 `demo/output/a1/`：`evaluation.json` 为官方评分，`error_analysis.json` 为离线错例诊断，`trace.txt` 为实际执行轨迹，`resources.txt` 为耗时和内存记录。
 
 ## 真实主检测与故障降级
 
-规则位于 `demo/rules/demo_sigma.yml`；`demo_zircolite.json` 为对应的两条预编译 SQL 演示规则，交给真正的 Zircolite 执行。它不是通用 Sigma 编译器。
+规则位于 `参赛者初始Docker/submission_agent/adapters/zircolite/rules/`。`demo_sigma.yml` 是 Sigma 源规则，`demo_zircolite.json` 是 Zircolite 使用的预编译规则。
 
 已在本机验证真实 Zircolite 4.0.1。其他环境首次安装时执行安装脚本，仅使用被忽略的 `demo/.tools/`，固定源码 commit 和依赖：
 
@@ -115,7 +117,7 @@ python3 -m demo --review live
 ## 测试与实现入口
 
 ```bash
-python3 -m unittest discover -s demo/tests -v
+python3 -m unittest discover -s demo/tests -t . -v
 cd go_review
 go test ./...
 go vet ./...
@@ -123,8 +125,6 @@ go vet ./...
 
 测试覆盖原始 ID 回溯、越界路径、行号、正常命令反例、跨主机关联、时间窗口、Action 去重、高置信保留、TA 独立输出、未知模型 ID 拒绝、网关 429 不重试、缺失用量保留预算、失败不残留完成标志。真实 Eino HTTP 边界使用本地假网关测试，不产生付费请求。
 
-- A：`demo/data_pipeline.py`、`demo/zircolite_adapter.py`、样本。
-- B：`demo/detection.py`、演示 Sigma / SQL 规则。
-- C：`demo/__main__.py`、`demo/reviewer.py`、`go_review/`。
+运行代码统一放在 `参赛者初始Docker/submission_agent/` 下。A 维护 `data_pipeline/` 和 `adapters/zircolite/`，B 维护 `detection/`、`correlation/` 和 `scoring/`，C 维护 `agent/`、`submission/`、`runner.py` 及仓库根的 `go_review/`。
 
-主检测与编排参考：[Zircolite 官方项目](https://github.com/wagga40/Zircolite)、[Eino 官方 Chain 接口](https://github.com/cloudwego/eino/blob/v0.9.23/compose/chain.go)。本 demo 保留独立入口，复用附件官方读取与评分代码；完整训练集交叉验证和最终 Docker 提交尚未实现。
+`python3 -m demo` 复用同一套检测模块，保留本地诊断入口。容器构建和训练验证命令见[提交工程 README](../参赛者初始Docker/README.md)。

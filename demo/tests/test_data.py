@@ -5,7 +5,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from demo.data_pipeline import load_scenario
+from submission_agent.data_pipeline import EventRepository, load_scenario
 
 
 class DataTests(unittest.TestCase):
@@ -83,15 +83,19 @@ class DataTests(unittest.TestCase):
         flow = {"timestamp_ms": 1703862001045, "hostname": "host", "object": "FLOW",
                 "action": "CONNECT", "objectID": "uuid-connection", "pid": 12,
                 "properties": {"dst_ip": "192.0.2.1", "dst_port": "443"}}
-        events, stored = self.load_fixture({"data/ecar.json": json.dumps(process) + "\n" + json.dumps(flow)}, {
+        linked_flow = {**flow, "actorID": "uuid-process"}
+        records = "\n".join(map(json.dumps, (process, flow, linked_flow)))
+        events, stored = self.load_fixture({"data/ecar.json": records}, {
             "pr-process": {"filepath": "data/ecar.json", "linenumber": 1},
-            "pr-flow": {"filepath": "data/ecar.json", "linenumber": 2}})
+            "pr-flow": {"filepath": "data/ecar.json", "linenumber": 2},
+            "pr-linked-flow": {"filepath": "data/ecar.json", "linenumber": 3}})
         self.assertEqual(events[0].raw["EventID"], 1)
         self.assertEqual(events[0].raw["Image"], "powershell.exe")
         self.assertTrue(events[0].timestamp.startswith("2023-12-29T15:00:00.045"))
         self.assertEqual(events[0].process_key, "host:uuid-process")
         self.assertIsNone(events[1].process_key)
         self.assertEqual(events[1].dst_ip, "192.0.2.1")
+        self.assertEqual(events[2].process_key, events[0].process_key)
         self.assertEqual(stored["pr-process"]["raw"], process)
 
     def test_zeek_and_plain_text_are_preserved_without_invented_process(self):
@@ -103,6 +107,54 @@ class DataTests(unittest.TestCase):
         self.assertIsNone(events[0].process_key)
         self.assertIsNotNone(events[0].timestamp)
         self.assertEqual(stored["pr-text"]["raw"]["raw_text"], "second line")
+
+    def test_repository_keeps_cross_source_references_and_duplicate_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = {
+                "host/ecar.json": json.dumps({"timestamp_ms": 1703862000000, "hostname": "host", "principal": "user",
+                    "object": "PROCESS", "action": "TERMINATE", "objectID": "process-1",
+                    "properties": {"session_id": "42"}}),
+                "host/syslog.log": "<86>1 2023-12-29T15:00:00Z host systemd-logind 100 - - New session 42 of user user.",
+                "sensor/ssl.json": json.dumps({"ts": 1703862000, "uid": "conn-1", "cert_chain_fuids": ["file-1"]}),
+                "sensor/files.json": json.dumps({"ts": 1703862000, "fuid": "file-1", "conn_uids": ["conn-1"]}),
+                "sensor/x509.json": json.dumps({"ts": 1703862000, "id": "file-1"}),
+                "host/bash_history/user.bash_history": "#1703862000\nfirst command\ncontinued\n#1703862001\nsecond command",
+            }
+            index = {}
+            for name, content in files.items():
+                p = root / "data" / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content)
+                index[name] = {"filepath": f"data/{name}", "linenumber": 1}
+            index["duplicate"] = index["host/ecar.json"]
+            index["next-command"] = {**index["host/bash_history/user.bash_history"], "linenumber": 2}
+            (root / "Label_Index.json").write_text(json.dumps(index))
+            load_scenario(root, root / "events.sqlite")
+            repo = EventRepository(root / "events.sqlite")
+            self.assertEqual(repo.evidence_ids_at("data/host/ecar.json", 1), ["duplicate", "host/ecar.json"])
+            self.assertEqual(repo.get_by_physical_id("duplicate").event_type, "process_exit")
+            self.assertEqual(repo.get_by_physical_id("next-command").command_line, "second command")
+            self.assertEqual(repo.get_by_physical_id("host/bash_history/user.bash_history").command_line, "first command\ncontinued")
+            self.assertEqual({e.physical_id for e in repo.search(entity=("session", "host:42"))},
+                             {"duplicate", "host/ecar.json", "host/syslog.log"})
+            self.assertEqual({e.physical_id for e in repo.search(entity=("zeek_fuid", "data/sensor:file-1"))},
+                             {"sensor/x509.json", "sensor/files.json", "sensor/ssl.json"})
+            self.assertEqual({e.physical_id for e in repo.search(entity=("zeek_uid", "data/sensor:conn-1"))},
+                             {"sensor/files.json", "sensor/ssl.json"})
+            self.assertEqual(repo.get_evidence("host/syslog.log")["raw"]["raw_text"], files["host/syslog.log"])
+
+    def test_malformed_record_does_not_erase_other_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "data").mkdir()
+            (root / "data/events.json").write_text('{\n{"EventID": 1, "Computer": "host"}\n')
+            (root / "Label_Index.json").write_text(json.dumps({
+                f"pr-{n}": {"filepath": "data/events.json", "linenumber": n} for n in (1, 2)}))
+            db = root / "events.sqlite"
+            self.assertEqual([e.physical_id for e in load_scenario(root, db)], ["pr-2"])
+            with closing(sqlite3.connect(db)) as connection:
+                self.assertEqual(connection.execute("SELECT physical_id FROM load_errors").fetchall(), [("pr-1",)])
 
     def test_unsupported_extension_fails_explicitly(self):
         with self.assertRaisesRegex(ValueError, "unsupported log format"):
