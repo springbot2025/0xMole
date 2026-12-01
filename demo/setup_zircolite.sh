@@ -35,5 +35,5 @@ else:
 PY
 "$PYTHON_BIN" -m venv "$DEMO_DIR/.tools/zircolite-venv"
 "$DEMO_DIR/.tools/zircolite-venv/bin/python" -m pip install \
-    -r "$DEMO_DIR/zircolite.lock.txt" "$DEMO_DIR/.tools/zircolite"
+    -r "$DEMO_DIR/../参赛者初始Docker/requirements.txt" "$DEMO_DIR/.tools/zircolite"
 printf '%s\n' 'Zircolite installed locally. Run: python3 -m demo --zircolite required --review mock'

@@ -1,0 +1,12 @@
+**
+!go_review/
+!go_review/go.mod
+!go_review/go.sum
+!go_review/cmd/
+!go_review/cmd/**
+!参赛者初始Docker/
+!参赛者初始Docker/requirements.txt
+!参赛者初始Docker/submission_agent/
+!参赛者初始Docker/submission_agent/**
+**/__pycache__/
+**/*.py[cod]

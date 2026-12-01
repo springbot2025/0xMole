@@ -9,7 +9,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .models import Event
+from ...domain import Event
 
 
 def run_zircolite(
@@ -17,13 +17,17 @@ def run_zircolite(
 ) -> tuple[list[dict], dict]:
     if command is None:
         configured = os.environ.get("ZIRCOLITE_CMD", "")
-        executable = shutil.which("zircolite") or shutil.which("Zircolite")
-        command = shlex.split(configured) if configured else [executable] if executable else []
-        local_tools = Path(__file__).resolve().parent / ".tools"
-        local_python = local_tools / "zircolite-venv" / "bin" / "python"
-        local_script = local_tools / "zircolite" / "zircolite.py"
-        if not command and local_python.is_file() and local_script.is_file():
-            command = [str(local_python), str(local_script)]
+        if configured:
+            command = shlex.split(configured)
+        else:
+            executable = shutil.which("zircolite") or shutil.which("Zircolite")
+            command = [executable] if executable else []
+        if not command:
+            local_tools = Path(__file__).resolve().parents[4] / "demo" / ".tools"
+            local_python = local_tools / "zircolite-venv" / "bin" / "python"
+            local_script = local_tools / "zircolite" / "zircolite.py"
+            if local_python.is_file() and local_script.is_file():
+                command = [str(local_python), str(local_script)]
     if not command:
         return [], {"status": "unavailable", "engine": "zircolite",
                     "reason": "Zircolite not installed; set ZIRCOLITE_CMD to its CLI command"}
@@ -56,14 +60,15 @@ def run_zircolite(
         for result in results:
             if not isinstance(result, dict) or not isinstance(result.get("matches"), list):
                 raise ValueError("invalid Zircolite rule result")
+            rule_id = result.get("id", "")
+            title = result.get("title", "")
+            level = result.get("rule_level", "unknown")
+            tags = result.get("tags", [])
+            tactics = ["TA0002"] if "attack.execution" in tags else []
             for match in result["matches"]:
                 physical_id = match.get("molephysicalid") if isinstance(match, dict) else None
-                rule_id = result.get("id", "")
-                tags = result.get("tags", [])
-                tactics = ["TA0002"] if "attack.execution" in tags else []
                 hits.append({"physical_id": physical_id, "rule_id": rule_id,
-                             "title": result.get("title", ""),
-                             "level": result.get("rule_level", "unknown"), "tactics": tactics})
+                             "title": title, "level": level, "tactics": tactics})
         return hits, {"status": "used", "engine": "zircolite", "hits": len(hits),
                       "ruleset": str(rules), "reason": "real Zircolite CLI completed successfully"}
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:

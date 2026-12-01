@@ -6,14 +6,16 @@ from dataclasses import asdict
 from itertools import islice
 import json
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import time
 
-from .data_pipeline import load_scenario
-from .detection import analyze, apply_reviews
-from .reviewer import ReviewSession
-from .zircolite_adapter import run_zircolite
+from submission_agent.data_pipeline import load_scenario
+from submission_agent.detection import analyze
+from submission_agent.agent.review import apply_reviews
+from submission_agent.agent.reviewer import ReviewSession
+from submission_agent.adapters.zircolite import run_zircolite
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,20 +49,30 @@ def run(args) -> dict:
     if any(path.parent.name not in expected_names for path in (output / "answers").glob("*/predict.json")):
         raise ValueError("Output contains predictions from different scenarios; choose a fresh output directory")
     reviewer = ReviewSession(args.reviewer.resolve())
+    workspace = Path(tempfile.gettempdir()) / "0xmole"
+    workspace.mkdir(exist_ok=True)
     reports = []
     for scenario in scenarios:
         started = time.monotonic()
         print(f"\n[场景] {scenario.name}")
-        events = load_scenario(scenario, output / "diagnostics" / scenario.name / "events.sqlite")
-        load_seconds = time.monotonic() - started
-        print(f"[读取] {len(events)} 条记录，已保留原始 ID / 文件 / 行号，写入 SQLite")
-        for e in events[:args.limit]:
-            print(f"  {e.physical_id} | {e.event_type} | {e.hostname} | {e.filepath}:{e.linenumber}")
-        with tempfile.TemporaryDirectory(prefix="0xmole-demo-") as work:
+        diagnostics = output / "diagnostics" / scenario.name
+        with tempfile.TemporaryDirectory(prefix="demo-", dir=workspace) as temporary:
+            work = Path(temporary)
+            evidence_db = work / "events.sqlite"
+            try:
+                events = load_scenario(scenario, evidence_db)
+            finally:
+                if evidence_db.is_file():
+                    diagnostics.mkdir(parents=True, exist_ok=True)
+                    shutil.move(evidence_db, diagnostics / evidence_db.name)
+            load_seconds = time.monotonic() - started
+            print(f"[读取] {len(events)} 条记录，已保留原始 ID / 文件 / 行号，写入 SQLite")
+            for e in events[:args.limit]:
+                print(f"  {e.physical_id} | {e.event_type} | {e.hostname} | {e.filepath}:{e.linenumber}")
             if args.zircolite == "off":
                 hits, engine = [], {"status": "disabled", "engine": "zircolite", "reason": "用户选择关闭，运行 Python 补充检测"}
             else:
-                hits, engine = run_zircolite(events, Path(work), timeout=args.engine_timeout)
+                hits, engine = run_zircolite(events, work, timeout=args.engine_timeout)
         print(f"[主检测] Zircolite: {engine['status']}，命中 {len(hits)} 条")
         if engine.get("reason"):
             print(f"  {engine['reason']}")
@@ -73,9 +85,13 @@ def run(args) -> dict:
             for reason in c["reasons"]:
                 print(f"    依据：{reason}")
         candidates = []
-        by_id = {e.physical_id: e for e in events}
-        for c in analysis["candidates"][:6]:
-            candidates.append(dict(c, summary=json.dumps(by_id[c["physical_id"]].raw, ensure_ascii=False)[:1000]))
+        if args.review != "off":
+            review_batch = analysis["candidates"][:6]
+            review_ids = {c["physical_id"] for c in review_batch}
+            raw_by_id = {e.physical_id: e.raw for e in events if e.physical_id in review_ids}
+            for c in review_batch:
+                summary = json.dumps(raw_by_id[c["physical_id"]], ensure_ascii=False)[:1000]
+                candidates.append(dict(c, summary=summary))
         reviews, review_info = reviewer.review(candidates, args.review)
         if reviews:
             analysis = apply_reviews(analysis, reviews)
@@ -95,10 +111,10 @@ def run(args) -> dict:
             elif event.event_type == "network":
                 reason = "未在限定时间内关联到同主机、同强进程标识的高置信进程种子"
             else:
-                reason = "未命中本演示的两条可疑 PowerShell 行为规则"
+                reason = "未产生规则或关联候选"
             exclusions.append({"physical_id": event.physical_id, "reason": reason})
             print(f"[排除] {event.physical_id}：{reason}；不代表已证明正常")
-        validate_prediction(analysis["prediction"], set(by_id))
+        validate_prediction(analysis["prediction"], {e.physical_id for e in events})
         for tactic, ids in analysis["prediction"]["ta_physical_ids"].items():
             print(f"[TA 排序] {tactic} → {', '.join(ids)}")
         target = output / "answers" / scenario.name / "predict.json"
@@ -109,7 +125,7 @@ def run(args) -> dict:
                   "excluded_count": len(events) - len(selected), "load_seconds": round(load_seconds, 3),
                   "elapsed_seconds": round(time.monotonic() - started, 3), "engine": engine,
                   "review": review_info, "reviews": reviews, "exclusions": exclusions, **analysis}
-        write_json(output / "diagnostics" / scenario.name / "analysis.json", report)
+        write_json(diagnostics / "analysis.json", report)
         reports.append(report)
         print(f"[输出] {target}")
         if len(selected) <= args.limit:

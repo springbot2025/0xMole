@@ -1,0 +1,82 @@
+title: Linux Shell Launches a Locally Installed or Temporary Program
+id: 78567729-ccc2-4cbb-9f67-04b4c0983c01
+status: experimental
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  image:
+    Image|startswith: ['/usr/local/bin/', '/usr/local/sbin/', '/tmp/', '/var/tmp/', '/dev/shm/']
+  parent:
+    ParentImage|endswith: ['/bash', '/sh', '/dash', '/zsh', '/fish', '/ksh']
+  condition: image and parent
+falsepositives:
+  - Locally installed administrative tools and builds
+level: medium
+tags: [attack.execution]
+---
+title: Sysmon Records a Process Access to the Windows Authentication Service
+id: 78567729-ccc2-4cbb-9f67-04b4c0983c02
+status: experimental
+logsource:
+  product: windows
+  service: sysmon
+detection:
+  selection:
+    EventID: 10
+    TargetImage|endswith: '\lsass.exe'
+    GrantedAccess: ['0x1010', '0x1410', '0x143a', '0x1fffff', '0x1f0fff']
+  condition: selection
+falsepositives:
+  - Endpoint protection or diagnostic software
+level: medium
+tags: [attack.credential_access]
+---
+title: Windows Security Audit Log Cleared
+id: 78567729-ccc2-4cbb-9f67-04b4c0983c03
+status: experimental
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 1102
+  condition: selection
+falsepositives:
+  - Authorized administrative maintenance
+level: high
+tags: [attack.defense_evasion]
+---
+title: Windows Executable Started from a User Download or Temporary Directory
+id: 78567729-ccc2-4cbb-9f67-04b4c0983c04
+status: experimental
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  locations:
+    Image|contains: ['\Downloads\', '\AppData\Local\Temp\', '\Windows\Temp\']
+  executable:
+    Image|endswith: '.exe'
+  condition: locations and executable
+falsepositives:
+  - Installers and portable applications
+level: medium
+tags: [attack.execution]
+---
+title: Windows Service Host Starts a Command Interpreter
+id: 78567729-ccc2-4cbb-9f67-04b4c0983c05
+status: experimental
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  parent:
+    ParentImage|endswith: ['\svchost.exe', '\services.exe', '\wmiprvse.exe', '\wsmprovhost.exe', '\taskeng.exe']
+  interpreter:
+    Image|endswith: ['\cmd.exe', '\powershell.exe', '\pwsh.exe', '\wscript.exe', '\cscript.exe']
+  condition: parent and interpreter
+falsepositives:
+  - Scheduled jobs and remote administration
+level: medium
+tags: [attack.execution]

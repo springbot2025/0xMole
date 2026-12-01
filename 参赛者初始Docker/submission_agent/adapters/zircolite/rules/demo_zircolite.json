@@ -1,0 +1,117 @@
+[
+  {
+    "title": "Demo PowerShell EncodedCommand",
+    "id": "4e450602-542e-409c-a71c-4ddde7103011",
+    "status": "experimental",
+    "description": "Synthetic demo rule; match is suspicious evidence, not proof of maliciousness.",
+    "author": "0xMole demo",
+    "tags": [
+      "attack.execution",
+      "attack.t1059.001"
+    ],
+    "falsepositives": [
+      "Legitimate scripted administration"
+    ],
+    "level": "high",
+    "rule": [
+      "SELECT * FROM logs WHERE EventID=1 AND (lower(Image) LIKE '%powershell.exe' OR lower(Image) LIKE '%pwsh.exe') AND lower(CommandLine) LIKE '%-encodedcommand%'"
+    ],
+    "filename": "demo_sigma.yml",
+    "channel": [
+      "Microsoft-Windows-Sysmon/Operational"
+    ],
+    "eventid": [
+      1
+    ]
+  },
+  {
+    "title": "Demo PowerShell DownloadString",
+    "id": "4e450602-542e-409c-a71c-4ddde7103012",
+    "status": "experimental",
+    "description": "Synthetic demo rule; match is suspicious evidence, not proof of maliciousness.",
+    "author": "0xMole demo",
+    "tags": [
+      "attack.execution",
+      "attack.t1059.001"
+    ],
+    "falsepositives": [
+      "Legitimate scripted administration"
+    ],
+    "level": "high",
+    "rule": [
+      "SELECT * FROM logs WHERE EventID=1 AND (lower(Image) LIKE '%powershell.exe' OR lower(Image) LIKE '%pwsh.exe') AND lower(CommandLine) LIKE '%downloadstring(%'"
+    ],
+    "filename": "demo_sigma.yml",
+    "channel": [
+      "Microsoft-Windows-Sysmon/Operational"
+    ],
+    "eventid": [
+      1
+    ]
+  },
+  {
+    "title": "Linux Shell Launches a Locally Installed or Temporary Program",
+    "id": "78567729-ccc2-4cbb-9f67-04b4c0983c01",
+    "status": "experimental",
+    "tags": [
+      "attack.execution"
+    ],
+    "level": "medium",
+    "rule": [
+      "SELECT * FROM logs WHERE SourceType='ecar' AND EventID=1 AND (Image LIKE '/usr/local/bin/%' OR Image LIKE '/usr/local/sbin/%' OR Image LIKE '/tmp/%' OR Image LIKE '/var/tmp/%' OR Image LIKE '/dev/shm/%') AND (ParentImage LIKE '%/bash' OR ParentImage LIKE '%/sh' OR ParentImage LIKE '%/dash' OR ParentImage LIKE '%/zsh' OR ParentImage LIKE '%/fish' OR ParentImage LIKE '%/ksh')"
+    ],
+    "filename": "context_sigma.yml"
+  },
+  {
+    "title": "Sysmon Records a Process Access to the Windows Authentication Service",
+    "id": "78567729-ccc2-4cbb-9f67-04b4c0983c02",
+    "status": "experimental",
+    "tags": [
+      "attack.credential_access"
+    ],
+    "level": "medium",
+    "rule": [
+      "SELECT * FROM logs WHERE SourceType='sysmon' AND EventID=10 AND lower(TargetImage) LIKE '%lsass.exe' AND lower(GrantedAccess) IN ('0x1010','0x1410','0x143a','0x1fffff','0x1f0fff')"
+    ],
+    "filename": "context_sigma.yml"
+  },
+  {
+    "title": "Windows Security Audit Log Cleared",
+    "id": "78567729-ccc2-4cbb-9f67-04b4c0983c03",
+    "status": "experimental",
+    "tags": [
+      "attack.defense_evasion"
+    ],
+    "level": "high",
+    "rule": [
+      "SELECT * FROM logs WHERE SourceType='windows_security' AND EventID=1102"
+    ],
+    "filename": "context_sigma.yml"
+  },
+  {
+    "title": "Windows Executable Started from a User Download or Temporary Directory",
+    "id": "78567729-ccc2-4cbb-9f67-04b4c0983c04",
+    "status": "experimental",
+    "tags": [
+      "attack.execution"
+    ],
+    "level": "medium",
+    "rule": [
+      "SELECT * FROM logs WHERE EventID IN (1, 4688) AND lower(replace(Image, char(92), '/')) LIKE '%.exe' AND (lower(replace(Image, char(92), '/')) LIKE '%downloads/%' OR lower(replace(Image, char(92), '/')) LIKE '%appdata/local/temp/%' OR lower(replace(Image, char(92), '/')) LIKE '%windows/temp/%')"
+    ],
+    "filename": "context_sigma.yml"
+  },
+  {
+    "title": "Windows Service Host Starts a Command Interpreter",
+    "id": "78567729-ccc2-4cbb-9f67-04b4c0983c05",
+    "status": "experimental",
+    "tags": [
+      "attack.execution"
+    ],
+    "level": "medium",
+    "rule": [
+      "SELECT * FROM logs WHERE EventID IN (1, 4688) AND (lower(ParentImage) LIKE '%svchost.exe' OR lower(ParentImage) LIKE '%services.exe' OR lower(ParentImage) LIKE '%wmiprvse.exe' OR lower(ParentImage) LIKE '%wsmprovhost.exe' OR lower(ParentImage) LIKE '%taskeng.exe') AND (lower(Image) LIKE '%cmd.exe' OR lower(Image) LIKE '%powershell.exe' OR lower(Image) LIKE '%pwsh.exe' OR lower(Image) LIKE '%wscript.exe' OR lower(Image) LIKE '%cscript.exe')"
+    ],
+    "filename": "context_sigma.yml"
+  }
+]

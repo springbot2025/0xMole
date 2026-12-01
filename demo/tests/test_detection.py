@@ -1,8 +1,11 @@
 from dataclasses import replace
 import unittest
 
-from demo.detection import analyze, apply_reviews
-from demo.models import Event
+from submission_agent.correlation import EvidenceIndex
+from submission_agent.detection import analyze
+from submission_agent.agent.review import apply_reviews
+from submission_agent.scoring import reselect
+from submission_agent.domain import Event
 
 
 def event(physical_id, *, kind="process", host="workstation.example", key="process-a",
@@ -42,7 +45,9 @@ class DetectionTests(unittest.TestCase):
                   replace(network("pr-old"), timestamp="2026-12-01T01:00:00Z"),
                   replace(network("pr-missing"), timestamp=None),
                   replace(network("pr-naive"), timestamp="2026-12-01T00:00:10")]
-        self.assertEqual(analyze(events, [])["prediction"]["physical_id_set"], ["pr-seed"])
+        result = analyze(events, [])
+        self.assertEqual(result["prediction"]["physical_id_set"], [])
+        self.assertEqual([c["physical_id"] for c in result["candidates"]], ["pr-seed"])
 
     def test_same_action_does_not_cause_unbounded_expansion(self):
         result = analyze([event("pr-seed"), network("pr-net-a"), network("pr-net-b")], [])
@@ -51,21 +56,54 @@ class DetectionTests(unittest.TestCase):
 
     def test_all_high_confidence_records_remain_even_when_action_is_covered(self):
         result = analyze([event("pr-seed-a"), event("pr-seed-b")], [])
-        self.assertEqual(result["selection"]["mandatory_ids"], ["pr-seed-a", "pr-seed-b"])
-        self.assertEqual(len(result["actions"]), 1)
+        for candidate in result["candidates"]:
+            candidate["score"] = 0.93
+        selected = reselect(result)
+        self.assertEqual(selected["selection"]["mandatory_ids"], ["pr-seed-a", "pr-seed-b"])
+        self.assertEqual(len(selected["actions"]), 1)
 
     def test_real_engine_hit_owns_seed_and_preserves_evidence(self):
         result = analyze([event("pr-seed")], [{"physical_id": "pr-seed", "rule_id": "r1",
             "title": "Demo", "level": "high", "tactics": ["TA0002"]}])
         self.assertEqual(result["candidates"][0]["source"], "zircolite")
         self.assertEqual(result["candidates"][0]["evidence_ids"], ["pr-seed"])
-        self.assertEqual(result["candidates"][0]["score"], 0.95)
+        self.assertEqual(result["candidates"][0]["score"], 0.62)
+        self.assertEqual(result["prediction"]["physical_id_set"], [])
 
     def test_ta_limit_and_deterministic_order(self):
-        result = analyze([event(f"pr-{i}", key=f"process-{i}") for i in range(4)], [])
+        result = analyze([e for i in range(4) for e in (event(f"pr-{i}", key=f"process-{i}"),
+                                                       network(f"net-{i}", key=f"process-{i}"))], [])
         self.assertEqual(result["prediction"]["ta_physical_ids"]["TA0002"],
                          ["pr-0", "pr-1", "pr-2"])
-        self.assertEqual(len(result["prediction"]["physical_id_set"]), 4)
+        self.assertEqual(len(result["prediction"]["physical_id_set"]), 8)
+
+    def test_pid_reuse_and_an_observed_exit_end_correlation(self):
+        seed = replace(event("pr-seed", key=None), raw={"Image": "powershell.exe", "ProcessId": "0x20"})
+        later = replace(event("pr-new", key=None), timestamp="2026-12-01T00:00:05Z",
+                        raw={"Image": "backup.exe", "ProcessId": 32})
+        flow = replace(network(key=None), raw={"Image": "powershell.exe", "ProcessId": 32})
+        self.assertEqual(EvidenceIndex([seed, flow]).owner(flow), seed)
+        self.assertIsNone(EvidenceIndex([seed, later, flow]).owner(flow))
+        strong = event("pr-strong")
+        exit_event = replace(strong, physical_id="pr-exit", event_type="process_exit", timestamp="2026-12-01T00:00:05Z")
+        self.assertIsNone(EvidenceIndex([strong, exit_event, network()]).owner(network()))
+
+    def test_windows_file_links_require_same_host_and_actor(self):
+        def record(pid, key, kind, when, *, host="station", **raw):
+            return replace(event(pid, kind=kind, host=host, key=key, command=None,
+                                 timestamp=f"2026-12-01T00:00:{when:02}Z"),
+                           raw={"SourceType": "ecar", **raw})
+        writer = record("writer", "writer-guid", "process", 1,
+                        Image="C:/Windows/System32/cmd.exe", ParentImage="C:/Windows/System32/svchost.exe")
+        reader = record("reader", "reader-guid", "process", 5,
+                        Image="C:/Windows/System32/service.exe")
+        artifact = "C:/Windows/custom/example.dll"
+        write = record("write", None, "file", 3, actorID="writer-guid", object="FILE", action="CREATE", FilePath=artifact)
+        load = record("load", None, "module", 6, actorID="reader-guid", object="MODULE", action="LOAD", FilePath=artifact)
+        result = analyze([writer, reader, write, load], [])
+        self.assertEqual(set(result["prediction"]["physical_id_set"]), {"writer", "reader", "write", "load"})
+        other_host = replace(load, hostname="other")
+        self.assertEqual(analyze([writer, reader, write, other_host], [])["prediction"]["physical_id_set"], [])
 
     def test_review_cannot_drop_mandatory_seed_and_reselects_medium(self):
         original = analyze([event("pr-seed"), network()], [])

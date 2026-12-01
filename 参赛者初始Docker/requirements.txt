@@ -1,6 +1,6 @@
 # Real Zircolite v4.0.1 dependencies, verified on Python 3.14.4 / Linux x86_64.
 # Source commit: ebfc85bb5fdff500081ce693760a7a5f9b46b609
-# Source is installed separately by setup_zircolite.sh; no machine-specific file URLs.
+# The pinned Zircolite source is installed separately.
 brotli==1.2.1
 certifi==2026.11.20
 chardet==5.2.0
@@ -38,3 +38,4 @@ rich-argparse==1.8.0
 texttable==1.7.4
 urllib3==2.8.0
 xxhash==4.1.0
+backports.zstd==1.8.1; python_version < "3.14"

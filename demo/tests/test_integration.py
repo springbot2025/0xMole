@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from demo.__main__ import validate_prediction
-from demo.reviewer import ReviewSession
+from submission_agent.agent.reviewer import ReviewSession
 
 
 ROOT = Path(__file__).resolve().parents[2]
