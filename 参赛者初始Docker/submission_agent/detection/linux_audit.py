@@ -226,13 +226,13 @@ def _session_followups(activities, sudo_commands, audit_rows, login, start, add)
                 tactics=["TA0004"], action=f"audit-root-shell:{login.physical_id}", evidence=[peer, login])
             break
 
-    seen = set()
+    reads = {}
     for at, syscall, execute, path in requested_reads:
-        if path in seen:
-            continue
-        seen.add(path)
         opened = next((item for when, item in opened_files[syscall.raw.get("ProcessId"), path]
                        if 0 <= when - at <= 2 and syscall.raw.get("ProcessId")), None)
+        if path not in reads or (opened and reads[path][0] is None):
+            reads[path] = opened, syscall, execute
+    for path, (opened, syscall, execute) in reads.items():
         primary = opened or execute
         score = 0.83 if opened else 0.74
         reason = ("同一进程成功打开了命令指定的凭据文件" if opened else "提权后的审计会话执行了明确指向凭据文件的读取命令")
