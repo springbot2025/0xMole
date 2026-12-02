@@ -12,10 +12,10 @@ import uuid
 
 # Priority order and prices (yuan per million tokens) follow the contest gateway contract.
 MODEL_PROFILES = {
+    "glm-5.3-flash": ("max", 0.8, 2.8),
     "deepseek-v4.1-flash": ("max", 2, 8),
-    "glm-5.3-flash": ("low", 0.8, 2.8),
     "hy4": ("max", 6, 18),
-    "glm-5.3": ("low", 8, 28),
+    "glm-5.3": ("max", 8, 28),
 }
 REQUEST_SECONDS = 45
 CAMPAIGN_REVIEW_SECONDS = 50 * 60
@@ -63,7 +63,8 @@ class ReviewSession:
         return self.accounted_yuan + reserve * remaining_scenes + request_reserve(model or self.models[0]) <= REVIEW_BUDGET_YUAN
 
     def review(self, candidates: list[dict], mode: str, *, deadline=None,
-               max_attempts=MAX_SCENE_REQUESTS, remaining_scenes=0) -> tuple[list[dict], dict]:
+               max_attempts=MAX_SCENE_REQUESTS, remaining_scenes=0,
+               retry_invalid=True) -> tuple[list[dict], dict]:
         info = {"mode": mode, "status": "disabled", "accounted_yuan": self.accounted_yuan,
                 "note": "未调用模型；沿用本地结果"}
         if mode == "off" or not candidates:
@@ -105,6 +106,8 @@ class ReviewSession:
             if not result.get("retryable"):
                 return reviews, report
             if result.get("invalid_result") and len(batch) > 1:
+                if not retry_invalid:
+                    return reviews, report
                 size = (len(batch) + 1) // 2
                 smaller = batch[:size]
                 if all(c.get("exploration") for c in smaller):

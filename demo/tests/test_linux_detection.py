@@ -4,6 +4,7 @@ import unittest
 from submission_agent.correlation import EvidenceIndex
 from submission_agent.detection import analyze
 from submission_agent.data_pipeline import _event
+from submission_agent.detection.linux_audit import _session_followups
 from submission_agent.detection.linux import linux_process_exit, linux_tls_anchor
 from submission_agent.domain import Event
 
@@ -92,3 +93,75 @@ class LinuxAuthenticationTests(unittest.TestCase):
         other = record("other", 5, "sshd", "Accepted password for operator from 192.0.2.2 port 22")
         unrelated = {c["physical_id"] for c in analyze([*failures, other, audit, syscall, execute], [])["candidates"]}
         self.assertEqual(unrelated, {"0"})
+
+    def test_session_followup_requires_root_and_same_process_file_open(self):
+        login = event("login", kind="session")
+        fields = {"AuditTime": "2.000", "AuditSerial": "2", "AuditUserId": "1000",
+                  "AuditEffectiveUid": "0", "Terminal": "pts/2", "ProcessId": "20",
+                  "Image": "/usr/bin/cat"}
+        launch = replace(event("launch"), raw=fields)
+        execute = replace(event("exec"), raw={"AuditType": "EXECVE", "Message": 'argc=2 a0="cat" a1="/etc/shadow"'})
+        opened = replace(event("open"), raw={**fields, "AuditTime": "2.001", "AuditSerial": "3",
+                         "Message": "SYSCALL=openat"})
+        path = replace(event("path"), raw={"AuditType": "PATH", "Message": 'name="/etc/shadow"'})
+        groups = {(login.hostname, ("2.000", "2")): [execute], (login.hostname, ("2.001", "3")): [path]}
+        result = []
+
+        def add(item, score, source, reason, **details):
+            result.append((item.physical_id, score, details["tactics"]))
+
+        _session_followups([(2.0, launch), (2.001, opened)], [], groups, login, 0, add)
+        self.assertEqual(result, [("path", 0.83, ["TA0006"])])
+        result.clear()
+        unrelated = replace(opened, raw={**opened.raw, "ProcessId": "21"})
+        _session_followups([(2.0, launch), (2.001, unrelated)], [], groups, login, 0, add)
+        self.assertEqual(result, [("exec", 0.74, ["TA0006"])])
+        result.clear()
+        unprivileged = replace(launch, raw={**fields, "AuditEffectiveUid": "1000"})
+        _session_followups([(2.0, unprivileged), (2.001, unrelated)], [], groups, login, 0, add)
+        self.assertEqual(result, [])
+
+
+    def test_persistence_requires_a_configuration_change(self):
+        from submission_agent.detection.linux_audit import _session_persistence_changes
+
+        login = event("login", kind="session")
+        syscall = replace(event("syscall"), raw={"AuditTime": "2.000", "AuditSerial": "2",
+                                                "Message": "a2=1 SYSCALL=openat"})
+        path = replace(event("path"), raw={"AuditType": "PATH",
+                                         "Message": 'name="/etc/systemd/system/example.service" nametype=NORMAL'})
+        audit = {(login.hostname, ("2.000", "2")): [path]}
+        findings = []
+
+        def add(record, score, source, reason, **fields):
+            findings.append((record.physical_id, fields["tactics"]))
+
+        _session_persistence_changes([(2, syscall)], audit, login, add)
+        self.assertEqual(findings, [])
+        changed = replace(syscall, raw={**syscall.raw, "Message": "a2=201 SYSCALL=openat"})
+        _session_persistence_changes([(2, changed)], audit, login, add)
+        self.assertEqual(findings, [("path", ["TA0003"])])
+
+    def test_runtime_audit_needs_matching_container_id_and_parent(self):
+        from submission_agent.data_pipeline import _event
+
+        def log(pid, second, source, message):
+            stamp = f"2026-01-01T00:00:{second:02}Z"
+            return _event(pid, "data/node/syslog.log", 1,
+                          {"raw_text": f"<14>1 {stamp} node {source} - - - {message}"})
+
+        identity = "a" * 64
+        runtime = log("runtime", 2, "containerd", f'msg="connecting to shim {identity}"')
+        syscall = log("shim", 1, "auditd", "type=SYSCALL msg=audit(1.000:1): pid=10 success=yes")
+        launch = log("shim-exec", 1, "auditd",
+                     f'type=EXECVE msg=audit(1.000:1): a0="containerd-shim-runc-v2" a1="-id" a2="{identity}"')
+        shell = log("shell", 3, "auditd", 'type=SYSCALL msg=audit(3.000:2): ppid=10 pid=11 euid=0 tty=pts0 exe="/bin/bash" success=yes SYSCALL=execve')
+        change = log("change", 4, "auditd", 'type=SYSCALL msg=audit(4.000:3): ppid=10 pid=11 exe="/bin/bash" success=yes SYSCALL=openat')
+        path = log("path", 4, "auditd", 'type=PATH msg=audit(4.000:3): name="/mnt/host/etc/cron.d/example" nametype=CREATE')
+        for app, expected in ((runtime, {"path", "shell"}),
+                              (log("other-runtime", 2, "containerd", f'msg="connecting to shim {"b"*64}"'), set())):
+            result = analyze([app, syscall, launch, shell, change, path], [])
+            self.assertEqual({c["physical_id"] for c in result["candidates"]}, expected)
+        unrelated_shell = replace(shell, raw={**shell.raw, "ParentProcessId": "99"})
+        result = analyze([runtime, syscall, launch, unrelated_shell, change, path], [])
+        self.assertEqual(result["candidates"], [])

@@ -1,8 +1,10 @@
 """Find interpreter trees corroborated by executable file creation."""
 
 from collections import defaultdict
+from ipaddress import ip_address
+import re
 
-from ..correlation import host, image, process_identity, timestamp
+from ..correlation import host, image, number, process_identity, timestamp
 
 
 _SCRIPT_HOSTS = {"cmd.exe", "powershell.exe", "pwsh.exe", "cscript.exe", "wscript.exe"}
@@ -56,3 +58,52 @@ def find_sysmon_trees(events, index, add):
                         and index.owner(related, 120) is event):
                     add(related, 0.72, "sysmon_tree", "同一进程实例的连接或 DNS 查询",
                         action=f"sysmon-network:{related.physical_id}", evidence=[event, artifact])
+
+
+_USER_STAGING = re.compile(r"/(?:users/[^/]+/(?:downloads|appdata/local/temp)|windows/temp)/")
+
+
+def find_windows_process_connections(events, index, add):
+    """Find unusual interactive launches corroborated by a child shell and outbound flow."""
+    for start in events:
+        raw = start.raw
+        if start.event_type != "process" or raw.get("SourceType") != "sysmon":
+            continue
+        path = image(raw.get("Image"))
+        parent = image(raw.get("ParentImage")).rsplit("/", 1)[-1]
+        staged = _USER_STAGING.search(path) and path.endswith((".exe", ".scr", ".com"))
+        interactive_screen_saver = path.endswith(".scr") and "/programdata/" in path and parent == "explorer.exe"
+        if not (staged or interactive_screen_saver):
+            continue
+        identity, began = process_identity(start), timestamp(start)
+        if identity is None or began is None:
+            continue
+        children = [child for child in index.by_parent.get(identity, ())
+                    if (when := timestamp(child)) is not None and 0 <= when - began <= 120
+                    and image(child.raw.get("Image")).rsplit("/", 1)[-1] in _SCRIPT_HOSTS]
+        if not children:
+            continue
+        connections = []
+        for flow in index.process.get(identity, ()):
+            if (flow.event_type != "network" or flow.raw.get("EventID") != 3
+                    or str(flow.raw.get("Initiated", "")).lower() in ("false", "0")
+                    or number(flow.raw.get("DestinationPort")) in (None, 0, 53, 80, 443)
+                    or index.owner(flow, 120) is not start):
+                continue
+            try:
+                address = ip_address(flow.dst_ip)
+            except ValueError:
+                continue
+            if not (address.is_loopback or address.is_link_local or address.is_multicast or address.is_unspecified):
+                connections.append(flow)
+        if not connections:
+            continue
+        child = min(children, key=lambda item: (item.timestamp, item.physical_id))
+        flow = min(connections, key=lambda item: (item.timestamp, item.physical_id))
+        action = f"windows-launch-connection:{start.physical_id}"
+        add(start, 0.83, "windows_launch_connection", "非典型位置启动的程序创建了解释器，且同一进程实例发起了出站连接",
+            tactics=["TA0002"], action=action, evidence=[child, flow])
+        add(flow, 0.79, "windows_launch_connection", "连接归属于同一可疑进程实例",
+            action=action + ":network", evidence=[start, child])
+        add(child, 0.78, "windows_launch_connection", "解释器由已关联出站连接的可疑进程启动",
+            tactics=["TA0002"], action=action + ":child", evidence=[start, flow])

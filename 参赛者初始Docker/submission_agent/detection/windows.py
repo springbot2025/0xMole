@@ -1,5 +1,6 @@
 """Recover Windows evidence corroborated by separate audit sources."""
 
+from bisect import bisect_left
 from collections import defaultdict
 import re
 
@@ -117,11 +118,9 @@ def enrich_windows(events, event_by_id, candidates, index, confirmed, add):
 
 
 def correlate_windows_object_access(events, index, candidates, add):
-    """Find object access and connection evidence owned by suspicious process instances."""
+    """Find object access and connection evidence and trace them back to their process instances."""
     files, flows = defaultdict(list), defaultdict(list)
     seeds = {pid for pid, candidate in candidates.items() if candidate["score"] >= 0.65}
-    if not seeds:
-        return
     for event in events:
         raw = event.raw
         event_id = raw.get("EventID")
@@ -132,12 +131,12 @@ def correlate_windows_object_access(events, index, candidates, add):
         if event_id == 5156 and (not event.dst_ip or raw.get("Direction") in ("%%14592", "Inbound")):
             continue
         owner = index.owner(event, 120)
-        if owner is None or owner.physical_id not in seeds:
+        if owner is None:
             continue
         (files if event_id == 4663 else flows)[owner.physical_id].append((event, owner))
     linked_connections = set()
     for pid, observations in files.items():
-        by_kind = defaultdict(dict)
+        by_kind = defaultdict(list)
         owner = observations[0][1]
         for event, _ in observations:
             path = image(event.raw["FilePath"])
@@ -149,27 +148,47 @@ def correlate_windows_object_access(events, index, candidates, add):
                 kind = "read-data"
             else:
                 continue
-            by_kind[kind].setdefault(path, event)
+            by_kind[kind].append((path, event))
         linked_flows = flows.get(pid, ())
+        owner_image = image(owner.raw.get("Image"))
+        user_location = bool(re.search(r"/(?:users/[^/]+/(?:downloads|desktop|appdata)|windows/temp)/", owner_image))
+        ordered_flows = sorted(((timestamp(event), event) for event, _ in linked_flows),
+                               key=lambda row: (row[0], row[1].physical_id))
+        flow_times = [at for at, _ in ordered_flows]
         for kind, objects in by_kind.items():
-            evidence = sorted(objects.values(), key=lambda event: (event.timestamp, event.physical_id))
-            primary = evidence[0]
-            nearby = next((event for event, _ in linked_flows
-                           if abs(timestamp(event) - timestamp(primary)) <= 30), None)
-            if len(evidence) < 2 and nearby is None:
+            evidence = sorted(objects, key=lambda row: (row[1].timestamp, row[1].physical_id))
+            representatives = []
+            next_distinct = [None] * len(evidence)
+            for i in range(len(evidence) - 2, -1, -1):
+                next_distinct[i] = evidence[i+1][1] if evidence[i][0] != evidence[i+1][0] else next_distinct[i+1]
+            for (_, primary), companion in zip(evidence, next_distinct):
+                at = timestamp(primary)
+                if companion is not None and timestamp(companion) - at > 30:
+                    companion = None
+                offset = bisect_left(flow_times, at)
+                nearest = ordered_flows[max(0, offset-1):offset+1]
+                nearby = min((event for when, event in nearest if abs(when - at) <= 30),
+                             key=lambda event: (abs(timestamp(event) - at), event.physical_id), default=None)
+                if pid not in seeds and not (user_location and nearby):
+                    continue
+                if companion is None and nearby is None:
+                    continue
+                strength = (bool(companion and nearby), bool(companion),
+                            -abs(timestamp(nearby) - at) if nearby else 0)
+                representatives.append((strength, primary, companion, nearby))
+            if not representatives:
                 continue
-            peers = [owner, *evidence[1:2]]
-            if nearby:
-                peers.append(nearby)
-            score = 0.77 if len(evidence) >= 2 and nearby else 0.71
-            add(primary, score, "windows_object_access", "可疑进程实例访问文件并有独立的同实例活动",
+            _, primary, companion, nearby = max(representatives, key=lambda row: row[0])
+            peers = [owner, *(event for event in (companion, nearby) if event is not None)]
+            score = 0.73 if companion and nearby else 0.71
+            add(primary, score, "windows_object_access", "文件访问与同一进程实例的其他活动相互印证",
                 action=f"windows-object:{pid}:{kind}", evidence=peers)
             if nearby:
                 linked_connections.add(pid)
                 add(nearby, 0.71, "windows_object_access", "同一进程实例的相邻网络连接",
                     action=f"windows-object:{pid}:connection", evidence=[owner, primary])
     for pid, connections in flows.items():
-        if pid in linked_connections:
+        if pid in linked_connections or pid not in seeds:
             continue
         event, owner = min(connections, key=lambda row: (row[0].timestamp, row[0].physical_id))
         add(event, 0.69, "windows_object_access", "可疑进程实例建立了出站连接",

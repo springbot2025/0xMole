@@ -12,7 +12,7 @@ from ..scoring import HIGH_CONFIDENCE, MINIMUM_EVIDENCE, CORRELATION_SECONDS, se
 from .directory import find_directory_enumeration
 from .linux import linux_process_exit, linux_tls_anchor, local_launch_peers
 from .network import find_network_activity
-from .sysmon_tree import find_sysmon_trees
+from .sysmon_tree import find_sysmon_trees, find_windows_process_connections
 from .zeek_connections import find_zeek_connections
 from .linux_audit import find_linux_activity
 from .windows import (
@@ -290,6 +290,7 @@ def _correlate(events, event_by_id, candidates, ps_seeds, interactive, local_ids
                 action=c["action_id"] + ":exit", evidence=[event_by_id[c["physical_id"]]])
     enrich_windows(events, event_by_id, candidates, index, windows, add)
     find_sysmon_trees(events, index, add)
+    find_windows_process_connections(events, index, add)
     correlate_windows_object_access(events, index, candidates, add)
     find_zeek_connections(events, index, add)
     find_directory_enumeration(events, index, add)

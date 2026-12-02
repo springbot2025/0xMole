@@ -27,6 +27,7 @@ def apply_reviews(analysis: dict, reviews: list[dict]) -> dict:
             result["candidates"].append(c)
             result["actions"].append({"action_id": c["action_id"], "physical_ids": [c["physical_id"]],
                                       "reason": "模型从原始日志发现的证据"})
+            c["evidence_ids"] = list(dict.fromkeys(c["evidence_ids"] + review["evidence_ids"]))
         c["review"] = review
         if c["score"] < HIGH_CONFIDENCE:
             c["review_excluded"] = review["decision"] == "exclude"
@@ -38,6 +39,8 @@ def apply_reviews(analysis: dict, reviews: list[dict]) -> dict:
                         c["review_promotion_block"] = "repeated_service_job_without_corroboration"
                         continue
                     c["score"] = threshold
+                if len(review["evidence_ids"]) == 1:
+                    c["unlinked_review_tactics"] = sorted(set(review["tactics"]) - set(c["tactics"]))
                 c["tactics"] = sorted(set(c["tactics"] + review["tactics"]))
     result["prediction"], result["selection"] = select_candidates(result["candidates"],
         threshold=threshold, coverage=selection["coverage"])
@@ -64,6 +67,7 @@ def review_scene(events, analysis, reviewer, mode, *, rule_hits, deadline=None, 
     batches = _review_batches(events, analysis, strong=strong, exploration=exploration)
     reviews, reports = [], []
     attempts_left = MAX_SCENE_REQUESTS
+    batch = next(batches, [])
     for position in range(1 if strong else MAX_SCENE_REQUESTS):
         if not attempts_left:
             break
@@ -71,11 +75,12 @@ def review_scene(events, analysis, reviewer, mode, *, rule_hits, deadline=None, 
             break
         if position and mode == "live" and not reviewer.can_review_extra(remaining_scenes):
             break
-        batch = next(batches, [])
         if not batch:
             break
+        next_batch = [] if strong else next(batches, [])
         decisions, info = reviewer.review(batch, mode, deadline=deadline,
-                                          max_attempts=attempts_left, remaining_scenes=remaining_scenes)
+                                          max_attempts=attempts_left, remaining_scenes=remaining_scenes,
+                                          retry_invalid=not next_batch)
         attempts_left -= max(1, len(info.get("attempted_models", ())))
         summaries = {c["candidate_id"]: c["summary"] for c in batch if c.get("exploration")}
         exploration_reviewed = {}
@@ -95,10 +100,12 @@ def review_scene(events, analysis, reviewer, mode, *, rule_hits, deadline=None, 
                     reviews.append(dict(decision, discovered_candidate=discoveries[cid]))
             exploration_reviewed[cid] = outcome
         outcomes = Counter(exploration_reviewed.get(cid, "no_decision") for cid in summaries)
-        reports.append(dict(info, candidate_count=len(batch), exploration_count=len(summaries),
+        reports.append(dict(info, candidate_count=len(batch), decision_counts=dict(Counter(d["decision"] for d in decisions)),
+                            exploration_count=len(summaries),
                             exploration_outcomes=dict(outcomes)))
-        if info["status"] not in ("ok", "mock"):
+        if info["status"] not in ("ok", "mock") and not info.get("invalid_result"):
             break
+        batch = next_batch[:2] if info.get("invalid_result") and info.get("finish_reason") == "length" else next_batch
     return reviews, reports
 
 
@@ -182,35 +189,56 @@ def _review_batches(events, analysis, *, strong=None, exploration=()):
         dimensions[c["candidate_id"]] = (behavior, machine, identity,
                                          event.raw.get("SourceType") or event.event_type)
     known = tuple(set() for _ in range(4))
+    reviewed_tactics = set()
 
     def novelty(candidate):
         action, *entities = dimensions[candidate["candidate_id"]]
-        return action in known[0], -sum(bool(value) and value not in seen
-                                      for value, seen in zip(entities, known[1:]))
+        return (action in known[0],
+                candidate["action_id"] in covered,
+                -len(set(candidate["tactics"]) - reviewed_tactics),
+                -sum(bool(value) and value not in seen for value, seen in zip(entities, known[1:])))
 
     def take(pool, limit, selected):
         for _ in range(min(limit, len(pool))):
             best = min(range(len(pool)), key=lambda i: novelty(pool[i]))
             candidate = pool.pop(best)
             selected.append(candidate)
+            reviewed_tactics.update(candidate["tactics"])
             for value, seen in zip(dimensions[candidate["candidate_id"]], known):
                 if value:
                     seen.add(value)
 
-    size, pending_slots = (3, 1) if strong else (6, 4)
+    size, pending_slots = (3, 1) if strong else (4, 2)
     discovery_pool = list(exploration)
     seen_evidence = set()
     for _ in range(1 if strong else 2):
         selected = []
-        take(discovery_pool, 3, selected)
+        take([c for c in pending if c["action_id"] not in covered and len(c["evidence_ids"]) > 1],
+             1 if strong else 2, selected)
+        selected_ids = {c["candidate_id"] for c in selected}
+        pending = [c for c in pending if c["candidate_id"] not in selected_ids]
+        take(discovery_pool, min(3, size - len(selected) - bool(existing)), selected)
         take(pending, max(pending_slots, size - len(existing)) - len(selected), selected)
         take(existing, size - len(selected), selected)
+        take(pending, size - len(selected), selected)
         take(discovery_pool, size - len(selected), selected)
         if not selected:
             return
-        fresh_links = {c["physical_id"]: linked.get(c["physical_id"]) for c in selected
-                       if linked.get(c["physical_id"]) not in seen_evidence}
-        batch = _review_payload(selected, event_by_id, fresh_links, threshold)
+        fresh_links = {}
+        for c in selected:
+            pid = c["physical_id"]
+            peer = linked.get(pid)
+            if peer in seen_evidence:
+                available = [other for other in c["evidence_ids"]
+                             if other != pid and other not in seen_evidence and other in event_by_id]
+                source = event_by_id[pid].raw.get("SourceType")
+                peer = min(available, key=lambda other: event_by_id[other].raw.get("SourceType") == source,
+                           default=None)
+            if peer:
+                fresh_links[pid] = peer
+        pending_actions = {c["physical_id"]: c["action_id"] for c in pending}
+        batch = _review_payload(selected, event_by_id, fresh_links, threshold,
+                                seen_evidence=seen_evidence, pending_actions=pending_actions)
         seen_evidence.update(pid for entry in batch for pid in entry["evidence_ids"])
         pending = [c for c in pending if c["physical_id"] not in seen_evidence]
         existing = [c for c in existing if c["physical_id"] not in seen_evidence]
@@ -218,9 +246,10 @@ def _review_batches(events, analysis, *, strong=None, exploration=()):
         yield batch
 
 
-def _review_payload(selected, event_by_id, linked, threshold):
-    # One corroborating record per candidate keeps the full batch within the prompt budget.
+def _review_payload(selected, event_by_id, linked, threshold, *, seen_evidence=(), pending_actions=None):
     batch = []
+    primaries = {c["physical_id"] for c in selected}
+    pending_actions = pending_actions or {}
     for c in selected:
         pid = c["physical_id"]
         entry = {
@@ -233,8 +262,33 @@ def _review_payload(selected, event_by_id, linked, threshold):
             entry["reasons"].append(f"同一服务脚本在 {job['hosts']} 台主机共出现 {job['records']} 次")
         if c.get("source") == "exploration":
             entry["exploration"] = True
+            if c.get("needs_context"):
+                entry["needs_context"] = True
         if other := linked.get(pid):
-            entry["context"] = {"physical_id": other, "summary": event_review_summary(event_by_id[other])}
+            entry["context"] = {"physical_id": other,
+                                "summary": event_review_summary(event_by_id[other], max_bytes=280)}
             entry["evidence_ids"].append(other)
+            primary, context = event_by_id[pid], event_by_id[other]
+            needs_chain = c.get("source") in ("windows_launch_connection", "linux_runtime_audit")
+            if needs_chain:
+                # Keep a different pending action available as a primary in the next batch.
+                extra = next((item for item in c["evidence_ids"]
+                              if item not in (pid, other) and item in event_by_id and item not in seen_evidence
+                              and (item in primaries or pending_actions.get(item, c["action_id"]) == c["action_id"])), None)
+                if extra:
+                    entry["related"] = {
+                        "physical_id": extra, "summary": event_review_summary(event_by_id[extra], max_bytes=240),
+                    }
+                    entry["evidence_ids"].append(extra)
+            if host(primary) and host(primary) == host(context):
+                entry["relation"] = "same host"
+                process = process_identity(primary)
+                if process and process == process_identity(context):
+                    entry["relation"] = "same host and ProcessGuid"
+                elif (primary.process_key and context.parent_process_key == primary.process_key
+                      or context.process_key and primary.parent_process_key == context.process_key):
+                    entry["relation"] = "parent and child ProcessGuid"
+                elif needs_chain:
+                    entry["relation"] = "host audit and container runtime linkage" if c["source"] == "linux_runtime_audit" else "linked process launch and network evidence"
         batch.append(entry)
     return batch

@@ -3,6 +3,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
+import re
 
 
 PROCESS_LIFECYCLE = ("process", "process_start", "process_exit")
@@ -27,6 +28,18 @@ def host(event):
 
 def image(value):
     return (value or "").replace("\\", "/").lower()
+
+
+
+_DEVICE_IMAGE = re.compile(r"^/device/harddiskvolume\d+(/.+)$")
+
+
+def _same_process_image(observed, birth, device_path):
+    if observed == birth:
+        return bool(observed)
+    if device_path and (device := _DEVICE_IMAGE.fullmatch(observed)):
+        return bool(re.fullmatch(r"[a-z]:/.+", birth) and device[1] == birth[2:])
+    return False
 
 
 def number(value):
@@ -154,11 +167,25 @@ class EvidenceIndex:
             if offset > 1 and self.pid[key][offset - 2][0] == start:
                 return None
             observed = image(event.raw.get("Image"))
+            device_path = event.raw.get("EventID") == 5156
             if any((t := timestamp(e)) is not None and start <= t < when
-                   and image(e.raw.get("Image")) in ("", observed) for e in self.pid_exits[key]):
+                   and (not image(e.raw.get("Image")) or _same_process_image(observed, image(e.raw.get("Image")), device_path))
+                   for e in self.pid_exits[key]):
                 return None
-            return birth if observed and observed == image(birth.raw.get("Image")) and when - start <= window else None
+            return birth if when - start <= window and _same_process_image(observed, image(birth.raw.get("Image")), device_path) else None
         return None
+
+    def parent_process(self, event, window=600):
+        when, machine = timestamp(event), host(event)
+        if when is None or not machine or not event.parent_process_key:
+            return None
+        key = machine, event.parent_process_key.rsplit(":", 1)[-1].lower()
+        related = self.lifecycle.get(key, ())
+        last_exit = max((t for t, e in related if t <= when and e.event_type == "process_exit"),
+                        default=float("-inf"))
+        return max((e for t, e in related if e.event_type == "process" and last_exit < t <= when
+                    and when - t <= window and e.physical_id != event.physical_id),
+                   key=lambda e: (timestamp(e), e.physical_id), default=None)
 
     def same_process_records(self, seed, kind):
         """Find matching Windows records using PID, image, host, and close timestamps."""

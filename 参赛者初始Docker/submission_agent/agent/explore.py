@@ -6,6 +6,8 @@ from ..detection.windows import registry_change
 from ..detection.zeek_connections import connection_behavior
 from ..scoring import CORRELATION_SECONDS
 
+_SHELLS = {"cmd.exe", "powershell.exe", "pwsh.exe", "cscript.exe", "wscript.exe"}
+
 
 def exploration_candidates(events, known_ids, limit=12):
     """Choose a bounded sample across logging sources, hosts and time windows."""
@@ -38,8 +40,7 @@ def exploration_candidates(events, known_ids, limit=12):
             priority = 3 if volume >= 1024 * 1024 else priority
             key = (source, machine, behavior, hour, connection_behavior(event))
         elif behavior == "process" and source == "sysmon":
-            priority = 3 if event.parent_process_key and event.command_line and image(raw.get("Image")).rsplit("/", 1)[-1] in (
-                "cmd.exe", "powershell.exe", "pwsh.exe", "cscript.exe", "wscript.exe") else 1
+            priority = 3 if event.parent_process_key and event.command_line and image(raw.get("Image")).rsplit("/", 1)[-1] in _SHELLS else 1
             window = (event.timestamp or "")[:16]
             key = (source, machine, behavior, window, process_identity(event))
         elif event.event_type == "web" and (request := web_behavior(event)):
@@ -68,6 +69,7 @@ def exploration_candidates(events, known_ids, limit=12):
     # Round-robin across sources so that verbose endpoint logs cannot fill the sample.
     candidates = []
     activities = []
+    process_starts = []
     for offset in range(limit):
         for records in by_source.values():
             if offset >= len(records) or len(candidates) == limit:
@@ -83,13 +85,24 @@ def exploration_candidates(events, known_ids, limit=12):
             if event.event_type in ("shell", "registry"):
                 if key := process_identity(event):
                     activities.append((key, event, candidates[-1]))
+            if event.event_type == "process" and event.raw.get("SourceType") == "sysmon":
+                executable = image(event.raw.get("Image")).rsplit("/", 1)[-1]
+                command = image(event.command_line).strip().strip('"').rsplit("/", 1)[-1]
+                if executable in _SHELLS and command in ("", executable, executable.removesuffix(".exe")):
+                    candidates[-1]["needs_context"] = True
+                if event.parent_process_key and (machine := host(event)):
+                    key = machine, event.parent_process_key.rsplit(":", 1)[-1].lower()
+                    process_starts.append((key, event, candidates[-1]))
         if len(candidates) == limit or not any(len(records) > offset + 1 for records in by_source.values()):
             break
-    if activities:
-        wanted = {key for key, _, _ in activities}
+    if activities or process_starts:
+        wanted = {key for key, _, _ in activities + process_starts}
         lifecycles = EvidenceIndex(event for event in events if event.event_type in PROCESS_LIFECYCLE
                                    and process_identity(event) in wanted)
         for _, event, candidate in activities:
             if owner := lifecycles.owner(event, CORRELATION_SECONDS):
                 candidate["evidence_ids"].append(owner.physical_id)
+        for _, event, candidate in process_starts:
+            if parent := lifecycles.parent_process(event, CORRELATION_SECONDS):
+                candidate["evidence_ids"].append(parent.physical_id)
     return candidates

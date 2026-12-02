@@ -20,7 +20,8 @@ BINARY = ROOT / "go_review/bin/mole-review"
 class GatewayTests(unittest.TestCase):
     def invoke(self, unknown_id=False, with_usage=True, status=200, usage_override=None,
                invalid_json=False, try_next=False, run_submission=False, context_only=False, fenced_json=False,
-               models=("deepseek-v4.1-flash",), status_by_model=None, truncate_first=False):
+               models=("deepseek-v4.1-flash",), status_by_model=None, truncate_first=False,
+               weak=False, exclude=None, peer_quote=True, malformed_item=False):
         requests = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -38,7 +39,13 @@ class GatewayTests(unittest.TestCase):
                     replies.append({"i": len(inputs) + 1 if unknown_id else i, "d": "support",
                                     "t": ["TA0011" if run_submission else "TA0002"],
                                     "q": quote, "r": "supplied evidence"})
+                    if candidate.get("context") and peer_quote:
+                        replies[-1]["c"] = candidate["context"]["summary"].split(" | ")[-1]
+                    if exclude is not None:
+                        replies[-1].update(d="exclude", x=exclude)
                 truncated = truncate_first and len(requests) == 1
+                if malformed_item:
+                    replies.extend([{"i": 2, "d": False}, {"i": 100, "d": "support"}])
                 content = "invalid JSON" if invalid_json or truncated else json.dumps({"reviews": replies})
                 if fenced_json:
                     content = f"```json\n{content}\n```"
@@ -65,8 +72,10 @@ class GatewayTests(unittest.TestCase):
                    "MOLE_VERIFIED_TOKEN_LIMITS": "1"}
             candidate = {"candidate_id": "pr-1", "physical_id": "pr-1", "evidence_ids": ["pr-1"],
                          "tactics": ["TA0002"], "reasons": ["synthetic"], "summary": "Image=test.exe"}
-            if context_only:
+            if context_only or weak:
                 candidate["evidence_ids"].append("pr-linked")
+            if weak:
+                candidate.update(below_threshold=True, context={"physical_id": "pr-linked", "summary": "Image=peer.exe"})
             with patch.dict(os.environ, env):
                 session = ReviewSession(BINARY)
                 if run_submission:
@@ -119,19 +128,19 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual(info["status"], "ok")
                 self.assertEqual(len(requests), 1)
                 self.assertEqual((requests[0][1]["model"], requests[0][1]["reasoning_effort"]),
-                                 (model, "low" if model.startswith("glm-") else "max"))
+                                 (model, "max"))
                 self.assertAlmostEqual(session.accounted_yuan, cost)
 
     def test_incompatible_primary_falls_back_within_submission(self):
         requests, session, prediction = self.invoke(
             models=("glm-5.3-flash", "deepseek-v4.1-flash", "hy4"),
-            status_by_model={"deepseek-v4.1-flash": 400}, run_submission=True,
+            status_by_model={"glm-5.3-flash": 400}, run_submission=True,
         )
         self.assertEqual([(body["model"], body["reasoning_effort"]) for _, body in requests],
-                         [("deepseek-v4.1-flash", "max"), ("glm-5.3-flash", "low")])
-        self.assertNotIn("deepseek-v4.1-flash", session.models)
+                         [("glm-5.3-flash", "max"), ("deepseek-v4.1-flash", "max")])
+        self.assertNotIn("glm-5.3-flash", session.models)
         self.assertEqual((session.live_attempts, session.usage_reports), (2, 1))
-        self.assertAlmostEqual(session.accounted_yuan, .032136)
+        self.assertAlmostEqual(session.accounted_yuan, .01236)
         self.assertEqual(prediction["ta_physical_ids"]["TA0011"], ["pr-demo-002"])
 
     def test_unknown_effort_model_is_not_called(self):
@@ -146,7 +155,8 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(candidate["context"]["physical_id"], "pr-demo-001")
         self.assertIn("DestinationIp=", candidate["summary"])
         self.assertIn("CommandLine=", candidate["context"]["summary"])
-        self.assertEqual(candidate["evidence_ids"], ["pr-demo-002", "pr-demo-001"])
+        self.assertNotIn("candidate_id", candidate)
+        self.assertNotIn("evidence_ids", candidate)
         self.assertEqual(session.live_attempts, 1)
         self.assertEqual(prediction["ta_physical_ids"]["TA0011"], ["pr-demo-002"])
         self.assertEqual(prediction["physical_id_set"], [f"pr-demo-{i:03d}" for i in range(1, 5)])
@@ -163,12 +173,30 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual((reviews, info["status"]), ([], "failed"))
         self.assertAlmostEqual(session.accounted_yuan, .00036)
 
+    def test_valid_verdict_survives_unusable_items(self):
+        requests, _, reviews, info = self.invoke(malformed_item=True)
+        self.assertEqual((len(requests), info["status"]), (1, "ok"))
+        self.assertEqual([(r["candidate_id"], r["decision"]) for r in reviews], [("pr-1", "support")])
+
     def test_truncated_response_retries_smaller_batch_with_same_model(self):
         requests, session, reviews, info = self.invoke(truncate_first=True)
         self.assertEqual([len(json.loads(body["messages"][1]["content"])) for _, body in requests], [4, 2])
         self.assertEqual(info["attempted_models"], ["deepseek-v4.1-flash"] * 2)
         self.assertEqual(info["attempted_candidates"], [["pr-1", "pr-2", "pr-3", "pr-4"], ["pr-1", "pr-2"]])
         self.assertEqual((len(reviews), info["status"], session.usage_reports), (2, "ok", 2))
+
+    def test_weak_support_requires_a_quote_from_linked_evidence(self):
+        for quoted in (True, False):
+            with self.subTest(quoted=quoted):
+                _, _, reviews, _ = self.invoke(weak=True, peer_quote=quoted)
+                self.assertEqual(reviews[0]["decision"], "support" if quoted else "uncertain")
+                self.assertEqual(reviews[0]["evidence_ids"], ["pr-1", "pr-linked"] if quoted else ["pr-1"])
+
+    def test_exclusion_requires_concrete_ground(self):
+        for ground, expected in (("contradiction", "exclude"), ("missing", "uncertain")):
+            with self.subTest(ground=ground):
+                _, _, reviews, _ = self.invoke(exclude=ground)
+                self.assertEqual(reviews[0]["decision"], expected)
 
     def test_reported_token_overrun_disables_further_live_calls(self):
         requests, session, reviews, info = self.invoke(
@@ -188,7 +216,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(len(requests), 1)
         self.assertEqual(info["status"], "failed")
         self.assertEqual(reviews, [])
-        self.assertEqual(session.accounted_yuan, .032)
+        self.assertEqual(session.accounted_yuan, .012)
 
     def test_incomplete_usage_does_not_become_zero_cost(self):
         for usage in ({}, {"prompt_tokens": 100}, {"completion_tokens": 20}):

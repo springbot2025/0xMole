@@ -24,6 +24,7 @@ _AUDIT_ALIASES = {
     "res": "Outcome", "pid": "ProcessId", "exe": "Image", "comm": "AuditCommand",
     "addr": "SourceIp", "acct": "User", "success": "AuditSuccess",
     "euid": "AuditEffectiveUid", "cmd": "AuditRequestedCommand", "tty": "Terminal",
+    "ppid": "ParentProcessId",
 }
 _WEB_ACCESS = re.compile(r'^(\S+) \S+ (\S+) \[([^\]]+)\] "([^\"]*)" (\d{3})')
 
@@ -220,7 +221,7 @@ _REVIEW_FIELDS = (
 )
 
 
-def event_review_summary(event: Event) -> str:
+def event_review_summary(event: Event, *, max_bytes=450) -> str:
     """Format bounded review context from normalized fields, with evidence first."""
     fields = event.raw
     source = fields.get("SourceType") or Path(event.filepath).suffix.lstrip(".") or "unknown"
@@ -230,7 +231,7 @@ def event_review_summary(event: Event) -> str:
         if value is not None and value != "":
             excerpt = str(value).encode("utf-8", errors="replace")[:140].decode("utf-8", errors="ignore")
             parts.append(f"{field}={excerpt}")
-    return " | ".join(parts).encode("utf-8", errors="replace")[:450].decode("utf-8", errors="ignore")
+    return " | ".join(parts).encode("utf-8", errors="replace")[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def _references(event: Event):

@@ -83,3 +83,46 @@ class WindowsObjectAccessTests(unittest.TestCase):
         with_reuse = [*events, reused]
         correlate_windows_object_access(with_reuse, EvidenceIndex(with_reuse), {"start": {"score": 0.65}}, add)
         self.assertEqual(added, [])
+
+    def test_file_access_can_seed_candidate_with_device_path_connection(self):
+        program = "C:/Users/operator/Downloads/worker.exe"
+        start = _record("start", "process", "windows_security", 1, EventID=4688, Image=program)
+        first = _record("read", "file", "windows_security", 4, EventID=4663, Image=program,
+                        AccessMask="0x1", FilePath="C:/data/report.pdf")
+        second = replace(first, physical_id="second", raw={**first.raw, "FilePath": "C:/data/backup.zip"})
+        flow = replace(_record("flow", "network", "windows_security", 5, EventID=5156,
+                               Image="/Device/HarddiskVolume3/Users/operator/Downloads/worker.exe"),
+                       dst_ip="192.0.2.1")
+        added = {}
+
+        def add(event, score, source, reason, **kwargs):
+            added[event.physical_id] = (score, [peer.physical_id for peer in kwargs["evidence"]])
+
+        events = [start, first, second, flow]
+        correlate_windows_object_access(events, EvidenceIndex(events), {}, add)
+        self.assertEqual(added["read"], (0.73, ["start", "second", "flow"]))
+        added.clear()
+        wrong_flow = replace(flow, raw={**flow.raw, "Image": "/Device/HarddiskVolume3/Other/worker.exe"})
+        events = [start, first, second, wrong_flow]
+        correlate_windows_object_access(events, EvidenceIndex(events), {}, add)
+        self.assertEqual(added, {})
+
+    def test_interactive_launch_connection_requires_same_process_instance(self):
+        from submission_agent.detection.sysmon_tree import find_windows_process_connections
+
+        start = replace(_record("start", "process", "sysmon", 1, EventID=1,
+                                Image="C:/ProgramData/tools/example.scr", ParentImage="C:/Windows/explorer.exe"),
+                        process_key="workstation:launch")
+        child = replace(_record("child", "process", "sysmon", 3, EventID=1,
+                                Image="C:/Windows/System32/cmd.exe"),
+                        process_key="workstation:child", parent_process_key=start.process_key)
+        flow = replace(_record("flow", "network", "sysmon", 2, EventID=3, Initiated=True, DestinationPort=8443),
+                       process_key=start.process_key, dst_ip="192.0.2.10")
+        for candidate, expected in ((flow, {"start", "child", "flow"}),
+                                    (replace(flow, hostname="other"), set()),
+                                    (replace(flow, raw={**flow.raw, "Initiated": False}), set())):
+            results = set()
+            items = [start, child, candidate]
+            find_windows_process_connections(items, EvidenceIndex(items),
+                                             lambda event, *args, **kwargs: results.add(event.physical_id))
+            self.assertEqual(results, expected)

@@ -3,6 +3,7 @@ from dataclasses import replace
 from unittest.mock import Mock
 
 from submission_agent.agent.review import apply_reviews, review_scene
+from submission_agent.agent.explore import exploration_candidates
 from submission_agent.domain import Event
 
 
@@ -28,6 +29,18 @@ def candidates(count, *, strong=False):
 
 
 class ReviewBatchTests(unittest.TestCase):
+    def test_bare_sysmon_shell_links_the_observed_parent_start(self):
+        def launch(pid, when, image, command, parent=None, host="host"):
+            return Event(pid, "events.json", 1, f"2024-01-01T00:00:{when}Z", host, f"{host}:{pid}",
+                         parent, "process", command, None, {"SourceType": "sysmon", "Image": image})
+
+        parent = launch("pr-parent", "01", "payload.exe", "payload.exe /build")
+        shell = launch("pr-shell", "02", "powershell.exe", "powershell", "host:pr-parent")
+        candidate = next(c for c in exploration_candidates([parent, shell], set())
+                         if c["physical_id"] == shell.physical_id)
+        self.assertTrue(candidate["needs_context"])
+        self.assertEqual(candidate["evidence_ids"], ["pr-shell", "pr-parent"])
+
     def test_sparse_scene_uses_two_disjoint_batches_and_checks_existing_predictions(self):
         events, analysis = candidates(18)
         reviewer = Mock(disabled_reason=None)
@@ -41,9 +54,9 @@ class ReviewBatchTests(unittest.TestCase):
         reviewer.review.side_effect = respond
         reviews, reports = review_scene(events, analysis, reviewer, "live", rule_hits=0, remaining_scenes=2)
         first, second = [call.args[0] for call in reviewer.review.call_args_list]
-        self.assertEqual([report["candidate_count"] for report in reports], [6, 6])
-        self.assertEqual([c["physical_id"] for c in first[:4]], [f"pr-{i:02}" for i in range(4)])
-        self.assertTrue(all(c.get("below_threshold") for c in first[:4]))
+        self.assertEqual([report["candidate_count"] for report in reports], [4, 4])
+        self.assertEqual([c["physical_id"] for c in first[:2]], [f"pr-{i:02}" for i in range(2)])
+        self.assertTrue(all(c.get("below_threshold") for c in first[:2]))
         self.assertTrue({c["physical_id"] for c in second}.isdisjoint(
             pid for c in first for pid in c["evidence_ids"]))
         reviewer.can_review_extra.assert_called_once_with(2)
@@ -57,6 +70,23 @@ class ReviewBatchTests(unittest.TestCase):
         self.assertEqual([report["candidate_count"] for report in reports], [3])
         reviewer.can_review_extra.assert_not_called()
 
+    def test_uncovered_action_leads_the_first_batch_with_linked_evidence(self):
+        events, analysis = candidates(18)
+        analysis["selection"]["covered_action_ids"] = ["process-0", "process-1", "process-2"]
+        findings = analysis["candidates"]
+        findings[3].update(source="windows_launch_connection", evidence_ids=["pr-03", "pr-16", "pr-17"])
+        findings[17]["action_id"] = findings[3]["action_id"]
+        reviewer = Mock(disabled_reason=None)
+        reviewer.can_review_extra.return_value = True
+        reviewer.review.return_value = [], {"status": "ok"}
+        review_scene(events, analysis, reviewer, "live", rule_hits=25)
+        first, second = [call.args[0] for call in reviewer.review.call_args_list]
+        self.assertEqual(first[0]["physical_id"], "pr-03")
+        self.assertEqual(first[0]["context"]["physical_id"], "pr-16")
+        self.assertEqual(first[0]["related"]["physical_id"], "pr-17")
+        self.assertTrue({pid for c in first for pid in c["evidence_ids"]}.isdisjoint(
+            pid for c in second for pid in c["evidence_ids"]))
+
     def test_many_hits_for_one_action_still_use_exploration(self):
         events, analysis = candidates(14, strong=True)
         for candidate in analysis["candidates"]:
@@ -65,7 +95,7 @@ class ReviewBatchTests(unittest.TestCase):
         reviewer.can_review_extra.return_value = True
         reviewer.review.return_value = [], {"status": "ok"}
         _, reports = review_scene(events, analysis, reviewer, "live", rule_hits=100)
-        self.assertEqual([report["candidate_count"] for report in reports], [6, 6])
+        self.assertEqual([report["candidate_count"] for report in reports], [4, 4])
 
     def test_missing_endpoint_source_prevents_short_review_even_with_many_hits(self):
         events, analysis = candidates(10, strong=True)
@@ -74,7 +104,7 @@ class ReviewBatchTests(unittest.TestCase):
         reviewer.can_review_extra.return_value = True
         reviewer.review.return_value = [], {"status": "ok"}
         _, reports = review_scene(events, analysis, reviewer, "live", rule_hits=25)
-        self.assertEqual([report["candidate_count"] for report in reports], [6, 4])
+        self.assertEqual([report["candidate_count"] for report in reports], [4, 4])
 
     def test_extra_batch_yields_to_reserved_budget(self):
         events, analysis = candidates(18)
@@ -82,7 +112,24 @@ class ReviewBatchTests(unittest.TestCase):
         reviewer.review.return_value = [], {"status": "ok"}
         reviewer.can_review_extra.return_value = False
         _, reports = review_scene(events, analysis, reviewer, "live", rule_hits=1, remaining_scenes=20)
-        self.assertEqual([report["candidate_count"] for report in reports], [6])
+        self.assertEqual([report["candidate_count"] for report in reports], [4])
+
+    def test_invalid_first_batch_leaves_room_for_fresh_second_batch(self):
+        events, analysis = candidates(18)
+        reviewer = Mock(disabled_reason=None)
+        reviewer.can_review_extra.return_value = True
+        reviewer.review.side_effect = [
+            ([], {"status": "failed", "invalid_result": True, "finish_reason": "length", "attempted_models": ["glm"]}),
+            ([], {"status": "ok", "attempted_models": ["glm"]}),
+        ]
+        _, reports = review_scene(events, analysis, reviewer, "live", rule_hits=1)
+        first, second = reviewer.review.call_args_list
+        self.assertFalse(first.kwargs["retry_invalid"])
+        self.assertEqual(second.kwargs["max_attempts"], 1)
+        self.assertEqual(len(second.args[0]), 2)
+        self.assertEqual([report["status"] for report in reports], ["failed", "ok"])
+        self.assertTrue({c["physical_id"] for c in second.args[0]}.isdisjoint(
+            pid for c in first.args[0] for pid in c["evidence_ids"]))
 
     def test_empty_pool_recovers_only_original_log_with_cited_field(self):
         events = [

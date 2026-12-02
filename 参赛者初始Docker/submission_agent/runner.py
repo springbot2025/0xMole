@@ -29,6 +29,8 @@ def main():
     workspace.mkdir(parents=True, exist_ok=True)
     deadline = reviewer.started + 55 * 60
     failures = 0
+    glm_scenes = 0
+    glm_effective_scenes = 0
     for position, (name, index, _) in enumerate(scenarios, start=1):
         started = monotonic()
         try:
@@ -46,6 +48,7 @@ def main():
                     print(f"[runner] {name}: {engine['reason']}", file=sys.stderr)
                 matched = monotonic()
                 analysis = analyze(events, hits)
+                local_prediction = analysis['prediction']
                 detected = monotonic()
                 review_deadline = min(reviewer.started + CAMPAIGN_REVIEW_SECONDS, deadline - reserve)
                 reviews, batches = review_scene(events, analysis, reviewer, 'live',
@@ -53,12 +56,17 @@ def main():
                                                 remaining_scenes=len(scenarios) - position)
                 if reviews:
                     analysis = apply_reviews(analysis, reviews)
+                glm_reviewed = any(info['status'] == 'ok' and info.get('model', '').startswith('glm-')
+                                   for info in batches)
+                glm_scenes += glm_reviewed
+                glm_effective_scenes += glm_reviewed and analysis['prediction'] != local_prediction
                 for batch_number, info in enumerate(batches, 1):
                     attempts = ",".join(info.get("attempted_models", ())) or "-"
                     finish = info.get("finish_reason") or "-"
                     print(f"[review] {name}: batch={batch_number}, candidates={info['candidate_count']}, "
                           f"exploration={info['exploration_count']}, outcomes={info['exploration_outcomes']}, "
-                          f"{info['status']}, models={attempts}, finish_reason={finish}, accounted_yuan={info['accounted_yuan']:.6f}, "
+                          f"{info['status']}, models={attempts}, decisions={info['decision_counts']}, "
+                          f"finish_reason={finish}, accounted_yuan={info['accounted_yuan']:.6f}, "
                           f"elapsed={monotonic()-detected:.2f}s", file=sys.stderr)
                 prediction = analysis['prediction']
                 validate_prediction(prediction)
@@ -77,6 +85,7 @@ def main():
             print(f'[runner] {name}: {type(error).__name__}: {error}', file=sys.stderr)
             _write_prediction(answer / name / 'predict.json', {'ta_physical_ids': {}, 'physical_id_set': []})
     print(f"[runner] scenes={len(scenarios)}, failed={failures}, review_attempts={reviewer.live_attempts}, "
+          f"glm_reviewed_scenes={glm_scenes}, glm_scenes_with_changed_prediction={glm_effective_scenes}, "
           f"usage_reports={reviewer.usage_reports}, reported_input_tokens={reviewer.input_tokens}, "
           f"reported_output_tokens={reviewer.output_tokens}, "
           f"accounted_yuan={reviewer.accounted_yuan:.6f}, elapsed={monotonic()-reviewer.started:.2f}s",
