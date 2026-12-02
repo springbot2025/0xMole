@@ -10,6 +10,25 @@ import time
 import uuid
 
 
+# Priority order and prices (yuan per million tokens) follow the contest gateway contract.
+MODEL_PROFILES = {
+    "deepseek-v4.1-flash": ("max", 2, 8),
+    "glm-5.3-flash": ("max", 0.8, 2.8),
+    "hy4": ("max", 6, 18),
+    "glm-5.3": ("max", 8, 28),
+}
+REQUEST_SECONDS = 45
+CAMPAIGN_REVIEW_SECONDS = 50 * 60
+INPUT_LIMIT, OUTPUT_LIMIT = 8000, 2000
+REVIEW_BUDGET_YUAN = 2.40
+MAX_SCENE_REQUESTS = 2
+
+
+def request_reserve(model):
+    _, input_price, output_price = MODEL_PROFILES[model]
+    return (INPUT_LIMIT * input_price + OUTPUT_LIMIT * output_price) / 1_000_000
+
+
 class ReviewSession:
     def __init__(self, binary: Path):
         self.binary = binary
@@ -19,47 +38,88 @@ class ReviewSession:
         self.input_tokens = 0
         self.output_tokens = 0
         self.started = time.monotonic()
-        self.disabled_reason = self.live_disabled_reason()
-
-    @staticmethod
-    def live_disabled_reason():
-        if os.environ.get("MOLE_VERIFIED_TOKEN_LIMITS") != "1":
-            return "网关计费上限尚未验证"
         try:
             models = json.loads(os.environ.get("OPENAI_MODEL", "[]"))
         except ValueError:
             models = []
-        if (not isinstance(models, list) or "deepseek-v4.1-flash" not in models
-                or not os.environ.get("OPENAI_BASE_URL") or not os.environ.get("OPENAI_API_KEY")):
-            return "缺少凭据或正式模型白名单"
+        if isinstance(models, str):
+            models = [models]
+        self.models = [model for model in MODEL_PROFILES if isinstance(models, list) and model in models]
+        self.disabled_reason = self.live_disabled_reason()
+
+    def live_disabled_reason(self):
+        if os.environ.get("MOLE_VERIFIED_TOKEN_LIMITS") != "1":
+            return "网关计费上限尚未验证"
+        if not os.environ.get("OPENAI_BASE_URL") or not os.environ.get("OPENAI_API_KEY"):
+            return "缺少网关地址或任务凭据"
+        if not self.models:
+            return "平台名单中没有已适配的模型"
         return None
 
-    def review(self, candidates: list[dict], mode: str) -> tuple[list[dict], dict]:
+    def can_review_extra(self, remaining_scenes, *, model=None):
+        if self.disabled_reason or not self.models:
+            return False
+        reserve = request_reserve(self.models[0])
+        return self.accounted_yuan + reserve * remaining_scenes + request_reserve(model or self.models[0]) <= REVIEW_BUDGET_YUAN
+
+    def review(self, candidates: list[dict], mode: str, *, deadline=None,
+               max_attempts=MAX_SCENE_REQUESTS, remaining_scenes=0) -> tuple[list[dict], dict]:
         info = {"mode": mode, "status": "disabled", "accounted_yuan": self.accounted_yuan,
                 "note": "未调用模型；沿用本地结果"}
         if mode == "off" or not candidates:
             return [], dict(info, status="no_candidates") if mode != "off" else info
-        if time.monotonic() - self.started >= 50 * 60:
+        review_deadline = self.started + CAMPAIGN_REVIEW_SECONDS
+        if deadline is not None:
+            review_deadline = min(review_deadline, deadline)
+        if time.monotonic() + REQUEST_SECONDS > review_deadline:
             return [], dict(info, status="deadline", note="全局复核截止时间已到，沿用本地结果")
         if not self.binary.is_file():
             return [], dict(info, status="unavailable", note="Go/Eino 二进制未构建；沿用本地结果")
-        reserve = 0.032 if mode == "live" else 0.0
-        if mode == "live":
-            if self.disabled_reason:
-                return [], dict(info, status="disabled", note=self.disabled_reason)
-        if self.accounted_yuan + reserve > 2.40:
+        if mode != "live":
+            return self._attempt(candidates, mode, next(iter(MODEL_PROFILES)), info)
+        if self.disabled_reason:
+            return [], dict(info, status="disabled", note=self.disabled_reason)
+
+        attempts = []
+        for model in self.models[:max_attempts]:
+            if time.monotonic() + REQUEST_SECONDS > review_deadline:
+                break
+            if attempts and not self.can_review_extra(remaining_scenes, model=model):
+                break
+            count = self.live_attempts
+            reviews, result = self._attempt(candidates, mode, model, info)
+            if self.live_attempts != count:
+                attempts.append(model)
+            http_status = result.get("http_status")
+            if http_status in (401, 403):
+                self.disabled_reason = "比赛网关拒绝任务凭据"
+            elif http_status in (400, 404, 422):
+                self.models.remove(model)
+                if not self.models:
+                    self.disabled_reason = "平台名单中的已适配模型均拒绝复核请求"
+            if not result.get("retryable"):
+                return reviews, dict(result, attempted_models=attempts)
+        if attempts:
+            return [], dict(result, attempted_models=attempts)
+        return [], dict(info, status="deadline")
+
+    def _attempt(self, candidates, mode, model, info):
+        effort, input_price, output_price = MODEL_PROFILES[model]
+        reserve = request_reserve(model) if mode == "live" else 0.0
+        info = dict(info, model=model, reasoning_effort=effort, accounted_yuan=self.accounted_yuan)
+        if self.accounted_yuan + reserve > REVIEW_BUDGET_YUAN:
             return [], dict(info, status="budget_exhausted")
         request_id = uuid.uuid4().hex
         request = {"schema_version": "1", "request_id": request_id, "mode": mode,
-                   "model": "deepseek-v4.1-flash", "reasoning_effort": "none",
+                   "model": model, "reasoning_effort": effort,
                    "candidates": candidates,
-                   "limits": {"max_input_tokens": 8000, "max_output_tokens": 2000, "timeout_seconds": 20}}
+                   "limits": {"max_input_tokens": INPUT_LIMIT, "max_output_tokens": OUTPUT_LIMIT, "timeout_seconds": REQUEST_SECONDS}}
         self.accounted_yuan += reserve
         if mode == "live":
             self.live_attempts += 1
         try:
             completed = subprocess.run([str(self.binary)], input=json.dumps(request), text=True,
-                                       capture_output=True, timeout=20, check=True)
+                                       capture_output=True, timeout=REQUEST_SECONDS, check=True)
             response = json.loads(completed.stdout)
             if (response.get("schema_version") != "1" or response.get("request_id") != request_id
                     or response.get("engine") != "eino"
@@ -72,13 +132,22 @@ class ReviewSession:
                     self.usage_reports += 1
                     self.input_tokens += input_tokens
                     self.output_tokens += output_tokens
-                    actual = (input_tokens * 2 + output_tokens * 8) / 1_000_000
+                    actual = (input_tokens * input_price + output_tokens * output_price) / 1_000_000
                     self.accounted_yuan += actual - reserve
                     if input_tokens > request["limits"]["max_input_tokens"] or output_tokens > request["limits"]["max_output_tokens"]:
                         self.disabled_reason = "网关报告的计费用量超出请求上限"
                         return [], dict(info, status="limit_exceeded", accounted_yuan=round(self.accounted_yuan, 6),
                                         note=self.disabled_reason)
-            if response.get("status") != ("mock" if mode == "mock" else "ok"):
+            status = response.get("status")
+            if status == "gateway_error":
+                http_status = response.get("http_status")
+                return [], dict(info, status="failed", http_status=http_status,
+                                retryable=http_status in (400, 404, 422, 500, 502, 503, 504),
+                                accounted_yuan=round(self.accounted_yuan, 6), note="网关请求失败")
+            if status == "invalid_result":
+                return [], dict(info, status="failed", retryable=True,
+                                accounted_yuan=round(self.accounted_yuan, 6), note="模型响应格式无效")
+            if status != ("mock" if mode == "mock" else "ok"):
                 raise ValueError("Invalid review result")
             reviews = response.get("reviews")
             if not isinstance(reviews, list):
@@ -101,6 +170,9 @@ class ReviewSession:
             return reviews, dict(info, status=response["status"], engine="eino",
                                  accounted_yuan=round(self.accounted_yuan, 6),
                                  note="模拟响应，未调用真实模型" if mode == "mock" else "真实网关响应已校验")
+        except subprocess.TimeoutExpired:
+            return [], dict(info, status="failed", retryable=True,
+                            accounted_yuan=round(self.accounted_yuan, 6), note="复核超时")
         except (subprocess.SubprocessError, ValueError, OSError, TypeError, AttributeError):
             # Do not print raw stderr, gateway bodies or exception URLs with possible secrets.
             return [], dict(info, status="failed", accounted_yuan=round(self.accounted_yuan, 6),

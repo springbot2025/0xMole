@@ -1,9 +1,47 @@
 """Recover Windows evidence corroborated by separate audit sources."""
 
 from collections import defaultdict
+import re
 
 from ..correlation import host, image, number, sessions, same_account, timestamp
 from ..scoring import HIGH_CONFIDENCE, MINIMUM_EVIDENCE
+
+
+SERVICE_HOSTS = {"svchost.exe", "services.exe", "wmiprvse.exe", "wsmprovhost.exe", "taskeng.exe"}
+_BATCH_INVOCATION = re.compile(r'(?:^|\s)/c\s+.*?\.(?:bat|cmd)(?=["\s]|$)', re.I)
+_RUN_KEY = re.compile(r"/microsoft/windows/currentversion/(?:run|runonce|runonceex)(?:/|$)")
+REGISTRY_READ_ACTIONS = {"QUERY", "READ", "OPEN", "CLOSE"}
+
+
+def registry_change(event):
+    fields = event.raw
+    key, action = fields.get("RegistryKey"), fields.get("action")
+    if not key:
+        return False
+    if action in ("ADD", "REMOVE"):
+        return True
+    if action == "EDIT":
+        value, data = fields.get("RegistryValue"), fields.get("RegistryData")
+        return bool((value and data) or ((value or data) and _RUN_KEY.search(image(key))))
+    return False
+
+
+def mark_repeated_service_jobs(candidates, event_by_id):
+    groups = defaultdict(list)
+    for candidate in candidates:
+        event = event_by_id[candidate["physical_id"]]
+        parent = image(event.raw.get("ParentImage")).rsplit("/", 1)[-1]
+        program = image(event.raw.get("Image")).rsplit("/", 1)[-1]
+        if (event.event_type == "process" and program == "cmd.exe" and parent in SERVICE_HOSTS
+                and event.command_line and _BATCH_INVOCATION.search(event.command_line)
+                and (machine := host(event))):
+            groups[(parent, event.command_line.strip())].append((machine, candidate))
+    for records in groups.values():
+        hosts = len({machine for machine, _ in records})
+        if hosts < 3:
+            continue
+        for _, candidate in records:
+            candidate["repeated_service_job"] = {"hosts": hosts, "records": len(records)}
 
 
 def _artifact_key(event):

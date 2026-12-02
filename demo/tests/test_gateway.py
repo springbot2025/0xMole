@@ -19,7 +19,8 @@ BINARY = ROOT / "go_review/bin/mole-review"
 @unittest.skipUnless(BINARY.is_file(), "build Go reviewer to test its HTTP boundary")
 class GatewayTests(unittest.TestCase):
     def invoke(self, unknown_id=False, with_usage=True, status=200, usage_override=None,
-               invalid_json=False, try_next=False, run_submission=False, context_only=False, fenced_json=False):
+               invalid_json=False, try_next=False, run_submission=False, context_only=False, fenced_json=False,
+               models=("deepseek-v4.1-flash",), status_by_model=None):
         requests = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -40,7 +41,7 @@ class GatewayTests(unittest.TestCase):
                     result["usage"] = {"prompt_tokens": 100, "completion_tokens": 20}
                 if usage_override is not None:
                     result["usage"] = usage_override
-                self.send_response(status)
+                self.send_response((status_by_model or {}).get(body["model"], status))
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(json.dumps(result).encode())
@@ -53,7 +54,7 @@ class GatewayTests(unittest.TestCase):
         thread.start()
         try:
             env = {"OPENAI_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
-                   "OPENAI_API_KEY": "local-test-key", "OPENAI_MODEL": '["deepseek-v4.1-flash"]',
+                   "OPENAI_API_KEY": "local-test-key", "OPENAI_MODEL": json.dumps(models),
                    "MOLE_VERIFIED_TOKEN_LIMITS": "1"}
             candidate = {"candidate_id": "pr-1", "physical_id": "pr-1", "evidence_ids": ["pr-1"],
                          "tactics": ["TA0002"], "reasons": ["synthetic"]}
@@ -84,7 +85,7 @@ class GatewayTests(unittest.TestCase):
         requests, session, reviews, info = self.invoke()
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0][0], "/v1/chat/completions")
-        self.assertEqual(requests[0][1]["reasoning_effort"], "none")
+        self.assertEqual(requests[0][1]["reasoning_effort"], "max")
         self.assertEqual(requests[0][1]["max_tokens"], 2000)
         self.assertEqual(info["status"], "ok")
         self.assertEqual(reviews[0]["candidate_id"], "pr-1")
@@ -94,6 +95,36 @@ class GatewayTests(unittest.TestCase):
     def test_support_cannot_cite_only_the_linked_record(self):
         _, _, reviews, info = self.invoke(context_only=True)
         self.assertEqual((reviews, info["status"]), ([], "failed"))
+
+    def test_supported_models_use_their_own_effort_and_prices(self):
+        profiles = {
+            "glm-5.3-flash": .000136,
+            "glm-5.3": .00136,
+            "hy4": .00096,
+        }
+        for model, cost in profiles.items():
+            with self.subTest(model=model):
+                requests, session, _, info = self.invoke(models=(model, "hy4-flash"))
+                self.assertEqual(info["status"], "ok")
+                self.assertEqual(len(requests), 1)
+                self.assertEqual((requests[0][1]["model"], requests[0][1]["reasoning_effort"]), (model, "max"))
+                self.assertAlmostEqual(session.accounted_yuan, cost)
+
+    def test_incompatible_primary_falls_back_within_submission(self):
+        requests, session, prediction = self.invoke(
+            models=("glm-5.3-flash", "deepseek-v4.1-flash", "hy4"),
+            status_by_model={"deepseek-v4.1-flash": 400}, run_submission=True,
+        )
+        self.assertEqual([(body["model"], body["reasoning_effort"]) for _, body in requests],
+                         [("deepseek-v4.1-flash", "max"), ("glm-5.3-flash", "max")])
+        self.assertNotIn("deepseek-v4.1-flash", session.models)
+        self.assertEqual((session.live_attempts, session.usage_reports), (2, 1))
+        self.assertAlmostEqual(session.accounted_yuan, .032136)
+        self.assertEqual(prediction["ta_physical_ids"]["TA0011"], ["pr-demo-002"])
+
+    def test_unknown_effort_model_is_not_called(self):
+        requests, session, reviews, info = self.invoke(models=("hy4-flash",))
+        self.assertEqual((requests, session.live_attempts, reviews, info["status"]), ([], 0, [], "disabled"))
 
     def test_submission_applies_review_to_scenario_output(self):
         requests, session, prediction = self.invoke(run_submission=True, fenced_json=True)
@@ -134,7 +165,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(session.accounted_yuan, .032)
 
     def test_gateway_failure_does_not_retry(self):
-        requests, session, reviews, info = self.invoke(status=429)
+        requests, session, reviews, info = self.invoke(status=429, models=("deepseek-v4.1-flash", "glm-5.3-flash"))
         self.assertEqual(len(requests), 1)
         self.assertEqual(info["status"], "failed")
         self.assertEqual(reviews, [])

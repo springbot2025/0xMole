@@ -46,6 +46,12 @@ def _identifier(value) -> str | None:
     return value
 
 
+def _log_filename(path: Path) -> str:
+    if path.suffix[1:].isdigit() and path.stem.endswith(".log"):
+        return path.stem
+    return path.name
+
+
 def _fields(record: dict, location: str) -> dict:
     path = Path(location)
     suffix = path.suffix or location
@@ -81,14 +87,23 @@ def _fields(record: dict, location: str) -> dict:
     elif "timestamp_ms" in record:
         properties = record.get("properties", {})
         obj, action = record.get("object"), record.get("action")
+        # Keep previously converted SAGA records compatible with the explicit actions.
+        relation = record.get("saga_relation")
+        if obj == "PROCESS" and action == "CREATE" and relation == "Process Start":
+            action = "START"
+        elif obj == "FILE" and action == "QUERY" and relation == "QueryDirectory":
+            action = "QUERY_DIRECTORY"
         process_create = obj == "PROCESS" and action == "CREATE"
+        process_start = obj == "PROCESS" and action == "START"
         process_end = obj == "PROCESS" and action == "TERMINATE"
         flow = obj == "FLOW" and action == "CONNECT"
+        shell = obj == "SHELL" and action == "COMMAND"
         stamp = record["timestamp_ms"]
-        flat.update(SourceType="ecar", Computer=record.get("hostname"),
+        flat.update(SourceType="ecar", Computer=record.get("hostname"), action=action,
                     UtcTime=_timestamp(stamp / 1000) if isinstance(stamp, (int, float)) else None,
                     EventID=1 if process_create else 5 if process_end else 3 if flow else None,
-                    CommandLine=properties.get("command_line"), Image=properties.get("image_path"),
+                    CommandLine=properties.get("command_line") or (_text(properties.get("payload")) if shell else None),
+                    Image=properties.get("image_path"),
                     ParentImage=properties.get("parent_image_path"),
                     User=record.get("principal"), ProcessId=record.get("pid"), ParentProcessId=record.get("ppid"),
                     LogonId=properties.get("logon_id"), LogonGuid=properties.get("logon_guid"),
@@ -98,27 +113,41 @@ def _fields(record: dict, location: str) -> dict:
                     TargetProcessGuid=properties.get("target_process_uuid"), FilePath=properties.get("file_path"),
                     DestinationIp=properties.get("dst_ip"), DestinationPort=properties.get("dst_port"))
         # For FLOW, objectID identifies the connection and actorID identifies its process.
-        flat["ProcessGuid"] = record.get("objectID") if process_create or process_end else record.get("actorID") if flow else None
+        if obj == "REGISTRY":
+            flat.update(RegistryKey=_text(properties.get("key")), RegistryValue=_text(properties.get("value")),
+                        RegistryData=_text(properties.get("data")))
+        elif shell:
+            flat["ShellContext"] = _text(properties.get("context_info"))
+        if process_create or process_start or process_end:
+            flat["ProcessGuid"] = record.get("objectID")
+        elif flow or shell or obj == "REGISTRY" or (obj == "FILE" and action == "QUERY_DIRECTORY"):
+            flat["ProcessGuid"] = record.get("actorID")
         flat["ParentProcessGuid"] = record.get("actorID") if process_create else None
     elif "ts" in record:
         flat.update(SourceType="zeek", Sensor=path.parent.as_posix(), ZeekType=path.stem,
                     UtcTime=_timestamp(record["ts"]), Protocol=record.get("proto"),
                     SourceIp=record.get("id.orig_h"), SourcePort=record.get("id.orig_p"),
                     DestinationIp=record.get("id.resp_h"), DestinationPort=record.get("id.resp_p"))
-        for field in ("conn_uids", "cert_chain_fuids", "client_cert_chain_fuids", "uids", "fuids", "tx_hosts", "rx_hosts"):
+        for field in ("conn_uids", "cert_chain_fuids", "cert_chain_fps", "client_cert_chain_fuids", "uids", "fuids", "tx_hosts", "rx_hosts"):
             if field in record:
                 flat[field] = record[field]
-    elif path.name == "syslog.log":
+    elif _log_filename(path) == "syslog.log":
         parts = record["raw_text"].split(maxsplit=7)
         flat["SourceType"] = "syslog"
         if len(parts) == 8 and re.fullmatch(r"<\d+>1", parts[0]):
             _, stamp, host, application, pid, _, _, message = parts
             flat.update(UtcTime=stamp, Computer=host, Application=application, ProcessId=pid, Message=message)
+            if application == "auditd" and (audit := re.match(r"type=(\w+) msg=audit\([\d.]+:(\d+)\):", message)):
+                flat.update(AuditType=audit[1], AuditSerial=audit[2])
+                for field, key in (("terminal", "Terminal"), ("auid", "AuditUserId"), ("uid", "Uid"),
+                                   ("ses", "AuditSession"), ("res", "Outcome")):
+                    if match := re.search(rf"(?<![\w-]){field}=([^\s'\"]+)", message):
+                        flat[key] = match[1]
             if match := _LOGIN_SESSION.search(message):
                 flat.update(SessionId=match[1], User=match[2], SessionType="open")
             elif match := _PAM_ACCOUNT.search(message):
                 flat.update(User=match[1], SessionType="open" if "session opened" in message else "close")
-    elif path.name == "web_access.log":
+    elif _log_filename(path) == "web_access.log":
         flat.update(SourceType="web", Computer=path.parent.name)
         if match := _WEB_ACCESS.match(record["raw_text"]):
             flat.update(SourceIp=match[1], User=match[2], Request=match[4], StatusCode=int(match[5]),
@@ -141,8 +170,10 @@ def _event(physical_id: str, filepath: str, line: int, original: dict) -> Event:
     if source == "ecar":
         kind = {"USER_SESSION": "session", "FILE": "file", "MODULE": "module",
                 "REGISTRY": "registry", "THREAD": "thread"}.get(fields.get("object"), kind)
-        if fields.get("object") == "PROCESS" and fields.get("action") == "OPEN":
-            kind = "process_access"
+        if fields.get("object") == "PROCESS":
+            kind = {"OPEN": "process_access", "START": "process_start"}.get(fields.get("action"), kind)
+        elif fields.get("object") == "SHELL" and fields.get("action") == "COMMAND":
+            kind = "shell"
     elif source == "zeek":
         kind = {"conn": "network", "ssl": "tls", "x509": "certificate", "files": "network_file"}.get(
             fields["ZeekType"], fields["ZeekType"])
@@ -156,9 +187,12 @@ def _event(physical_id: str, filepath: str, line: int, original: dict) -> Event:
 
 
 _REVIEW_FIELDS = (
-    "EventID", "object", "action", "ImageLoaded", "FilePath", "TargetFilename",
+    "EventID", "object", "action", "RegistryValue", "RegistryKey", "RegistryData",
+    "ImageLoaded", "FilePath", "TargetFilename",
     "Image", "SourceImage", "TargetImage", "GrantedAccess", "ParentImage",
-    "CommandLine", "Message", "Request", "ProcessId", "ParentProcessId",
+    "CommandLine", "ShellContext", "Request", "StatusCode", "method", "uri", "status_code",
+    "query", "qtype_name", "QueryName", "QueryResults", "established", "server_name", "certificate.subject", "certificate.issuer",
+    "service", "duration", "orig_bytes", "resp_bytes", "Message", "ProcessId", "ParentProcessId",
     "SourceIp", "SourcePort", "DestinationIp", "DestinationPort", "Protocol",
     "User", "SessionId", "LogonId", "Computer",
 )
@@ -253,7 +287,7 @@ def load_scenario(path: Path, db_path: Path | None = None) -> list[Event]:
         for filepath, entries in grouped.items():
             target = official_reader._resolve_data_path({"filepath": filepath}, path / "data")
             suffix = target.suffix.lower()
-            if suffix not in {".json", ".jsonl", ".xml", ".log", ".bash_history"}:
+            if suffix not in {".json", ".jsonl", ".xml", ".log", ".bash_history"} and not _log_filename(target).endswith(".log"):
                 raise ValueError(f"unsupported log format: {filepath}")
             cache = {}  # Official whole-file caches are released at the next file.
             for physical_id, line in entries:

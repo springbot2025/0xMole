@@ -25,6 +25,21 @@ def network(physical_id="pr-net", **kwargs):
 
 
 class DetectionTests(unittest.TestCase):
+    def test_remote_interpreter_needs_attributed_executable_write(self):
+        root = replace(event("root", key="root"), raw={
+            "SourceType": "sysmon", "Image": "C:/Windows/System32/cmd.exe",
+            "ParentImage": "C:/Windows/System32/OpenSSH/sshd.exe"})
+        child = replace(event("child", key="child", timestamp="2026-12-01T00:00:01Z"),
+                        parent_process_key="workstation.example:root",
+                        raw={"SourceType": "sysmon", "Image": "C:/Tools/tool.exe"})
+        artifact = replace(event("artifact", kind="other", key="child", timestamp="2026-12-01T00:00:02Z"),
+                           raw={"SourceType": "sysmon", "EventID": 11, "TargetFilename": "C:/Temp/fixture.js"})
+        self.assertEqual(analyze([root, child], [])["prediction"]["physical_id_set"], [])
+        unrelated = replace(artifact, process_key="other")
+        self.assertEqual(analyze([root, child, unrelated], [])["prediction"]["physical_id_set"], [])
+        self.assertEqual(analyze([root, child, artifact], [])["prediction"]["physical_id_set"],
+                         ["artifact", "child", "root"])
+
     def test_sysmon_can_corroborate_download_sideload_without_ecar(self):
         directory = "C:/Users/user/Downloads/tool/"
         program = directory + "tool.exe"
@@ -156,7 +171,8 @@ class DetectionTests(unittest.TestCase):
         events = [replace(event(pid), raw={"SourceType": "zeek" if pid == "cross" else "sysmon"}) for pid in trial_ids]
         candidates = [
             {"physical_id": pid, "candidate_id": pid, "selected": pid in ids, "score": score,
-             "tactics": ["TA0002"] if pid == ids[0] else [], "evidence_ids": [pid, *links], "reasons": []}
+             "tactics": ["TA0002"] if pid == ids[0] else [], "evidence_ids": [pid, *links],
+             "action_id": pid, "reasons": []}
             for pid, score, links in [
                 (ids[0], 0.89, ["cross"]),
                 *((pid, 0.85, ["same"]) for pid in ids[1:]),
@@ -167,10 +183,24 @@ class DetectionTests(unittest.TestCase):
         ]
         analysis = {"candidates": candidates, "selection": {"thresholds": {"minimum_evidence": 0.75}}}
         batch = review_candidates(events, analysis)
-        self.assertEqual([c["physical_id"] for c in batch], ["untagged", *ids[:5]])
-        self.assertEqual(batch[0]["evidence_ids"], ["untagged", "cross"])
-        self.assertIn("source=zeek", batch[0]["context"]["summary"])
-        self.assertEqual(batch[2]["evidence_ids"], [ids[1], "same"])
+        self.assertEqual([c["physical_id"] for c in batch], ["below-threshold", "untagged", *ids[:4]])
+        self.assertTrue(batch[0]["below_threshold"])
+        self.assertEqual(batch[1]["evidence_ids"], ["untagged", "cross"])
+        self.assertIn("source=zeek", batch[1]["context"]["summary"])
+        self.assertEqual(batch[3]["evidence_ids"], [ids[1], "same"])
+
+    def test_supported_below_threshold_candidate_can_fill_missing_action(self):
+        record = event("weak")
+        hit = {"physical_id": "weak", "rule_id": "fixture", "title": "Fixture rule", "tactics": []}
+        analysis = analyze([record], [hit])
+        self.assertEqual(analysis["prediction"]["physical_id_set"], [])
+        self.assertTrue(review_candidates([record], analysis)[0]["below_threshold"])
+        review = {"candidate_id": "weak", "decision": "support", "tactics": ["TA0002"],
+                  "evidence_ids": ["weak"], "reason": "CommandLine shows encoded PowerShell execution"}
+        result = apply_reviews(analysis, [review])
+        self.assertEqual(result["prediction"]["physical_id_set"], ["weak"])
+        self.assertEqual(result["selection"]["mandatory_ids"], [])
+        self.assertEqual(apply_reviews(analysis, [{**review, "tactics": []}])["prediction"], analysis["prediction"])
 
     def test_uncertain_review_keeps_prediction(self):
         original = analyze([event("pr-seed"), network()], [])

@@ -8,8 +8,8 @@ import sys
 from .data_pipeline import load_scenario
 from .detection import analyze
 from .adapters.zircolite import run_zircolite
-from .agent.review import apply_reviews, review_candidates
-from .agent.reviewer import ReviewSession
+from .agent.review import apply_reviews, review_scene
+from .agent.reviewer import CAMPAIGN_REVIEW_SECONDS, ReviewSession
 from .submission.answers import _discover_scenarios, _write_prediction, validate_prediction
 
 
@@ -47,17 +47,25 @@ def main():
                 matched = monotonic()
                 analysis = analyze(events, hits)
                 detected = monotonic()
-                if not reviewer.disabled_reason and min(reviewer.started + 50 * 60, deadline - reserve) - detected >= 20:
-                    reviews, info = reviewer.review(review_candidates(events, analysis), 'live')
-                    if reviews:
-                        analysis = apply_reviews(analysis, reviews)
-                    print(f"[review] {name}: {info['status']}, accounted_yuan={info['accounted_yuan']:.6f}, "
+                review_deadline = min(reviewer.started + CAMPAIGN_REVIEW_SECONDS, deadline - reserve)
+                reviews, batches = review_scene(events, analysis, reviewer, 'live',
+                                                rule_hits=len(hits), deadline=review_deadline,
+                                                remaining_scenes=len(scenarios) - position)
+                if reviews:
+                    analysis = apply_reviews(analysis, reviews)
+                for batch_number, info in enumerate(batches, 1):
+                    attempts = ",".join(info.get("attempted_models", ())) or "-"
+                    print(f"[review] {name}: batch={batch_number}, candidates={info['candidate_count']}, "
+                          f"exploration={info['exploration_count']}, outcomes={info['exploration_outcomes']}, "
+                          f"{info['status']}, models={attempts}, accounted_yuan={info['accounted_yuan']:.6f}, "
                           f"elapsed={monotonic()-detected:.2f}s", file=sys.stderr)
                 prediction = analysis['prediction']
                 validate_prediction(prediction)
                 _write_prediction(answer / name / 'predict.json', prediction)
                 print(
                     f"[runner] {name}: {len(events)} records, {len(hits)} rule hits, "
+                    f"candidates={len(analysis['candidates'])}, "
+                    f"predicted_ids={len(prediction['physical_id_set'])}, tactics={len(prediction['ta_physical_ids'])}, "
                     f"load={loaded-started:.2f}s, engine={engine['status']}:{matched-loaded:.2f}s, "
                     f"detect={detected-matched:.2f}s, total={monotonic()-started:.2f}s",
                     file=sys.stderr,

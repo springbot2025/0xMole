@@ -5,6 +5,9 @@ from datetime import datetime
 from pathlib import Path
 
 
+PROCESS_LIFECYCLE = ("process", "process_start", "process_exit")
+
+
 def timestamp(event):
     if event.timestamp:
         try:
@@ -82,6 +85,7 @@ def same_account(left, right):
 class EvidenceIndex:
     def __init__(self, events):
         self.process = defaultdict(list)
+        self.lifecycle = defaultdict(list)
         self.pid = defaultdict(list)
         self.pid_exits = defaultdict(list)
         self.by_parent = defaultdict(list)
@@ -92,8 +96,10 @@ class EvidenceIndex:
         self.files = defaultdict(list)
         for event in events:
             raw, kind = event.raw, event.event_type
-            if kind in ("process", "process_exit", "network", "module", "file", "other") and (key := process_identity(event)):
+            if kind in (*PROCESS_LIFECYCLE, "network", "module", "file", "other") and (key := process_identity(event)):
                 self.process[key].append(event)
+                if kind in PROCESS_LIFECYCLE and (when := timestamp(event)) is not None:
+                    self.lifecycle[key].append((when, event))
             if kind == "process" and event.parent_process_key and host(event):
                 self.by_parent[host(event), event.parent_process_key.rsplit(":", 1)[-1].lower()].append(event)
             if kind in ("process", "process_exit") and (pid := number(raw.get("ProcessId"))) and (machine := host(event)):
@@ -114,6 +120,8 @@ class EvidenceIndex:
                 self.zeek[sensor, uid].append(event)
             if fid := raw.get("fuid") or (raw.get("id") if kind == "certificate" else None):
                 self.files[sensor, fid].append(event)
+            if kind == "certificate" and (fingerprint := raw.get("fingerprint")):
+                self.files[sensor, ("fingerprint", fingerprint)].append(event)
         self.pid_starts = {}
         for key, births in self.pid.items():
             pairs = sorted((t, e.physical_id, e) for e in births if (t := timestamp(e)) is not None)
@@ -125,8 +133,17 @@ class EvidenceIndex:
         if when is None or not host(event):
             return None
         if key := process_identity(event):
-            related = self.process[key]
-            births = [(timestamp(e), e) for e in related if e.event_type == "process"]
+            related = self.lifecycle.get(key, ())
+            last_exit = max((t for t, e in related if e.event_type == "process_exit" and t < when),
+                            default=float("-inf"))
+            births = [(t, e) for t, e in related if e.event_type != "process_exit"
+                      and last_exit < t and 0 <= when - t <= window]
+            _, birth = max(births, default=(None, None), key=lambda pair: (
+                pair[1].event_type == "process", pair[0],
+                bool(pair[1].command_line and (pair[1].parent_process_key or pair[1].raw.get("ParentImage"))),
+                pair[1].physical_id,
+            ))
+            return birth
         elif pid := number(event.raw.get("ProcessId")):
             key = host(event), pid
             offset = bisect_right(self.pid_starts.get(key, ()), when)
@@ -141,15 +158,7 @@ class EvidenceIndex:
                    and image(e.raw.get("Image")) in ("", observed) for e in self.pid_exits[key]):
                 return None
             return birth if observed and observed == image(birth.raw.get("Image")) and when - start <= window else None
-        else:
-            return None
-        births = [(t, e) for t, e in births if t is not None and 0 <= when - t <= window]
-        if not births:
-            return None
-        start, birth = max(births, key=lambda pair: (pair[0], pair[1].physical_id))
-        if any(e.event_type == "process_exit" and (t := timestamp(e)) is not None and start <= t < when for e in related):
-            return None
-        return birth
+        return None
 
     def same_process_records(self, seed, kind):
         """Find matching Windows records using PID, image, host, and close timestamps."""
@@ -169,11 +178,17 @@ class EvidenceIndex:
         matches = [e for e in self.flow.get(key, ()) if (t := timestamp(e)) is not None and abs(t - when) <= 3]
         if len(matches) != 1:
             return []
-        connection = matches[0]
+        return self.zeek_connection_records(matches[0], when)
+
+    def zeek_connection_records(self, connection, when):
         sensor, uid = connection.raw.get("Sensor"), connection.raw.get("uid")
+        if not sensor or not uid:
+            return []
         related = {e.physical_id: e for e in self.zeek[sensor, uid]}
         for e in tuple(related.values()):
             for ref in e.raw.get("cert_chain_fuids", ()) or ():
                 related.update((f.physical_id, f) for f in self.files[sensor, ref])
+            for ref in e.raw.get("cert_chain_fps", ()) or ():
+                related.update((f.physical_id, f) for f in self.files[sensor, ("fingerprint", ref)])
         return sorted((e for e in related.values() if (t := timestamp(e)) is not None and abs(t - when) <= 60),
                       key=lambda e: (timestamp(e), e.physical_id))

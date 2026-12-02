@@ -13,7 +13,7 @@ import time
 
 from submission_agent.data_pipeline import load_scenario
 from submission_agent.detection import analyze
-from submission_agent.agent.review import apply_reviews, review_candidates
+from submission_agent.agent.review import apply_reviews, review_scene
 from submission_agent.agent.reviewer import ReviewSession
 from submission_agent.adapters.zircolite import run_zircolite
 
@@ -84,8 +84,12 @@ def run(args) -> dict:
             print(f"  {c['physical_id']} | {c['source']} | score={c['score']:.2f}")
             for reason in c["reasons"]:
                 print(f"    依据：{reason}")
-        candidates = review_candidates(events, analysis) if args.review != "off" else []
-        reviews, review_info = reviewer.review(candidates, args.review)
+        reviews, batches = review_scene(events, analysis, reviewer, args.review, rule_hits=len(hits),
+                                        remaining_scenes=len(scenarios) - len(reports) - 1)
+        if batches:
+            review_info = batches[-1]
+        else:
+            _, review_info = reviewer.review([], args.review)
         if reviews:
             analysis = apply_reviews(analysis, reviews)
         print(f"[Go/Eino] {review_info['status']}：{review_info['note']}，费用账本 ¥{review_info['accounted_yuan']:.6f}")
@@ -117,7 +121,8 @@ def run(args) -> dict:
                   "events": [asdict(e) for e in events[:args.limit]], "events_truncated": len(events) > args.limit,
                   "excluded_count": len(events) - len(selected), "load_seconds": round(load_seconds, 3),
                   "elapsed_seconds": round(time.monotonic() - started, 3), "engine": engine,
-                  "review": review_info, "reviews": reviews, "exclusions": exclusions, **analysis}
+                  "review": review_info, "review_batches": batches, "reviews": reviews,
+                  "exclusions": exclusions, **analysis}
         write_json(diagnostics / "analysis.json", report)
         reports.append(report)
         print(f"[输出] {target}")

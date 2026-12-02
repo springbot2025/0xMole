@@ -9,8 +9,13 @@ import re
 from ..correlation import EvidenceIndex, host, image, process_identity, same_account, sessions, timestamp
 from ..domain import Event
 from ..scoring import HIGH_CONFIDENCE, MINIMUM_EVIDENCE, CORRELATION_SECONDS, select_candidates
+from .directory import find_directory_enumeration
 from .linux import linux_process_exit, linux_tls_anchor, local_launch_peers
-from .windows import enrich_windows
+from .network import find_network_activity
+from .sysmon_tree import find_sysmon_trees
+from .zeek_connections import find_zeek_connections
+from .linux_audit import find_linux_activity
+from .windows import REGISTRY_READ_ACTIONS, SERVICE_HOSTS, enrich_windows, mark_repeated_service_jobs, registry_change
 
 _LOCAL_PATHS = ("/usr/local/bin/", "/usr/local/sbin/", "/tmp/", "/var/tmp/", "/dev/shm/")
 _SHELLS = {"bash", "sh", "dash", "zsh", "fish", "ksh"}
@@ -44,8 +49,7 @@ def _windows_context(event):
     program, parent = image(event.raw.get("Image")), image(event.raw.get("ParentImage"))
     if program.endswith(".exe") and any(part in program for part in ("/downloads/", "/appdata/local/temp/", "/windows/temp/")):
         return "download"
-    if (program.rsplit("/", 1)[-1] in _INTERPRETERS and parent.rsplit("/", 1)[-1] in
-            {"svchost.exe", "services.exe", "wmiprvse.exe", "wsmprovhost.exe", "taskeng.exe"}):
+    if program.rsplit("/", 1)[-1] in _INTERPRETERS and parent.rsplit("/", 1)[-1] in SERVICE_HOSTS:
         return "service_shell"
     return None
 
@@ -56,7 +60,7 @@ def _powershell(event):
     if image(event.raw.get("Image")).rsplit("/", 1)[-1] not in {"powershell.exe", "pwsh.exe"}:
         return None
     command = event.command_line.lower()
-    if re.search(r"(?:^|\s)-encodedcommand(?:\s|$)", command):
+    if re.search(r"(?:^|\s)-(?:encodedcommand(?:\s|$)|enc\s+\S)", command):
         return "PowerShell 使用编码命令"
     if "downloadstring(" in command:
         return "PowerShell 将远程内容读取到内存"
@@ -125,6 +129,8 @@ def analyze(events: list[Event], hits: list[dict], *, correlate=True, coverage=T
             add(event_by_id[pid], 0.83, "process_correlation", "同一账户和 shell 在一小时内启动同目录的多种少见本地程序",
                 tactics=["TA0002"], evidence=[peer])
         _correlate(events, event_by_id, candidates, ps_seeds, interactive, {e.physical_id for e in local}, add)
+        find_network_activity(events, add)
+        find_linux_activity(events, add)
     result = sorted(candidates.values(), key=lambda c: c["physical_id"])
     for c in result:
         event = event_by_id[c["physical_id"]]
@@ -138,6 +144,7 @@ def analyze(events: list[Event], hits: list[dict], *, correlate=True, coverage=T
         if c["source"] == "artifact_correlation" and c["score"] >= threshold and _sideload_evidence(event):
             c["tactics"] = sorted(set(c["tactics"]) | {"TA0005"})
             c["reasons"].append("非系统目录中的同目录系统 DLL 加载（Sigma：Nasreddine Bencherchali, Nextron Systems）")
+    mark_repeated_service_jobs(result, event_by_id)
     prediction, selection = select_candidates(result, threshold=threshold, coverage=coverage)
     actions = defaultdict(list)
     for c in result:
@@ -151,6 +158,26 @@ def analyze(events: list[Event], hits: list[dict], *, correlate=True, coverage=T
 def _correlate(events, event_by_id, candidates, ps_seeds, interactive, local_ids, add):
     index = EvidenceIndex(events)
     windows = _windows_artifacts(events, event_by_id, candidates, index, add)
+    if ps_seeds:
+        registry_reads = Counter()
+        for event in events:
+            if event.event_type not in ("shell", "registry") or not event.raw.get("ProcessGuid"):
+                continue
+            owner = index.owner(event, CORRELATION_SECONDS)
+            if owner is None or owner.physical_id not in ps_seeds:
+                continue
+            parent_action = candidates[owner.physical_id]["action_id"]
+            if event.event_type == "shell" and event.command_line:
+                add(event, 0.70, "process_correlation", "同一可疑 PowerShell 进程实例的后续命令",
+                    action=f"{parent_action}:shell", evidence=[owner])
+            elif event.event_type == "registry":
+                if event.raw.get("action") in REGISTRY_READ_ACTIONS:
+                    registry_reads[owner.physical_id] += 1
+                elif registry_change(event):
+                    add(event, 0.70, "process_correlation", "同一可疑 PowerShell 进程实例的注册表状态变更",
+                        action=f"{parent_action}:registry", evidence=[owner])
+        for pid, count in registry_reads.items():
+            candidates[pid]["reasons"].append(f"同一进程实例另有 {count} 条常规注册表读取、打开或关闭记录")
     endpoint_flows = [e for e in events if e.event_type == "network" and e.hostname and e.dst_ip]
     destinations = Counter((host(e), e.dst_ip) for e in endpoint_flows)
     for event in endpoint_flows:
@@ -259,6 +286,9 @@ def _correlate(events, event_by_id, candidates, ps_seeds, interactive, local_ids
             add(end, 0.79, "process_correlation", "同一 Linux 进程实例的退出记录",
                 action=c["action_id"] + ":exit", evidence=[event_by_id[c["physical_id"]]])
     enrich_windows(events, event_by_id, candidates, index, windows, add)
+    find_sysmon_trees(events, index, add)
+    find_zeek_connections(events, index, add)
+    find_directory_enumeration(events, index, add)
 
 
 def _related_login(seed, index, when):
