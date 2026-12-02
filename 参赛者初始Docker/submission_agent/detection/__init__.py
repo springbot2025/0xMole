@@ -15,7 +15,10 @@ from .network import find_network_activity
 from .sysmon_tree import find_sysmon_trees
 from .zeek_connections import find_zeek_connections
 from .linux_audit import find_linux_activity
-from .windows import REGISTRY_READ_ACTIONS, SERVICE_HOSTS, enrich_windows, mark_repeated_service_jobs, registry_change
+from .windows import (
+    REGISTRY_READ_ACTIONS, SERVICE_HOSTS, correlate_windows_object_access, enrich_windows,
+    mark_repeated_service_jobs, registry_change,
+)
 
 _LOCAL_PATHS = ("/usr/local/bin/", "/usr/local/sbin/", "/tmp/", "/var/tmp/", "/dev/shm/")
 _SHELLS = {"bash", "sh", "dash", "zsh", "fish", "ksh"}
@@ -287,6 +290,7 @@ def _correlate(events, event_by_id, candidates, ps_seeds, interactive, local_ids
                 action=c["action_id"] + ":exit", evidence=[event_by_id[c["physical_id"]]])
     enrich_windows(events, event_by_id, candidates, index, windows, add)
     find_sysmon_trees(events, index, add)
+    correlate_windows_object_access(events, index, candidates, add)
     find_zeek_connections(events, index, add)
     find_directory_enumeration(events, index, add)
 

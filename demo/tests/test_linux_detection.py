@@ -3,6 +3,7 @@ import unittest
 
 from submission_agent.correlation import EvidenceIndex
 from submission_agent.detection import analyze
+from submission_agent.data_pipeline import _event
 from submission_agent.detection.linux import linux_process_exit, linux_tls_anchor
 from submission_agent.domain import Event
 
@@ -67,3 +68,27 @@ class LinuxLifecycleTests(unittest.TestCase):
         self.assertIsNone(linux_tls_anchor(owner, index, {"unrelated"}))
         self.assertIs(linux_tls_anchor(owner, index, {"shell", "unrelated"}), shell)
         self.assertIs(linux_tls_anchor(owner, index, {"owner", "shell"}), owner)
+
+
+class LinuxAuthenticationTests(unittest.TestCase):
+    def test_failed_ssh_then_success_links_only_matching_audit_session(self):
+        def record(pid, second, program, message):
+            text = f"<14>1 2026-01-01T00:00:{second:02}Z node {program} 10 - - {message}"
+            return _event(pid, "data/node/syslog.log", 1, {"raw_text": text})
+
+        failures = [record(str(i), i, "sshd", "Failed password for operator from 192.0.2.1 port 22")
+                    for i in range(5)]
+        success = record("login", 5, "sshd", "Accepted password for operator from 192.0.2.1 port 22")
+        audit = record("audit", 5, "auditd",
+                       "type=USER_START msg=audit(1.001:10): pid=10 ses=7 "
+                       "msg='acct=\"operator\" addr=192.0.2.1 res=success'")
+        syscall = record("syscall", 6, "auditd", 'type=SYSCALL msg=audit(1.002:11): ses=7 exe="/usr/bin/id" success=yes')
+        execute = record("execute", 6, "auditd", 'type=EXECVE msg=audit(1.002:11): argc=1 a0="id"')
+        # EXECVE records typically omit ses; the matching SYSCALL provides it.
+        candidates = {c["physical_id"]: c for c in analyze([*failures, success, audit, syscall, execute], [])["candidates"]}
+        self.assertEqual(candidates["0"]["evidence_ids"], ["0", "4", "login"])
+        self.assertIn("login", candidates)
+        self.assertEqual(candidates["execute"]["evidence_ids"], ["execute", "syscall", "audit"])
+        other = record("other", 5, "sshd", "Accepted password for operator from 192.0.2.2 port 22")
+        unrelated = {c["physical_id"] for c in analyze([*failures, other, audit, syscall, execute], [])["candidates"]}
+        self.assertEqual(unrelated, {"0"})

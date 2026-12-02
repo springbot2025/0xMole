@@ -33,8 +33,16 @@ def select_candidates(candidates, *, threshold, coverage):
             tactic_candidates[tactic].append(c)
     for c in candidates:
         c["selected"] = c["physical_id"] in selected
-    tactics = {tactic: [c["physical_id"] for c in sorted(evidence, key=_tactic_rank)[:3]]
-               for tactic, evidence in sorted(tactic_candidates.items())}
+    tactics = {}
+    for tactic, evidence in sorted(tactic_candidates.items()):
+        diverse, repeated = {}, []
+        for candidate in sorted(evidence, key=_tactic_rank):
+            action = candidate["action_id"]
+            if action in diverse:
+                repeated.append(candidate["physical_id"])
+            else:
+                diverse[action] = candidate["physical_id"]
+        tactics[tactic] = (list(diverse.values()) + repeated)[:3]
     return {"ta_physical_ids": tactics, "physical_id_set": sorted(selected)}, {
         "mandatory_ids": sorted(c["physical_id"] for c in mandatory), "greedy_ids": additional,
         "rejected_ids": sorted(c["physical_id"] for c in candidates if not c["selected"]),

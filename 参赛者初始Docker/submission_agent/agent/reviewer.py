@@ -13,9 +13,9 @@ import uuid
 # Priority order and prices (yuan per million tokens) follow the contest gateway contract.
 MODEL_PROFILES = {
     "deepseek-v4.1-flash": ("max", 2, 8),
-    "glm-5.3-flash": ("max", 0.8, 2.8),
+    "glm-5.3-flash": ("low", 0.8, 2.8),
     "hy4": ("max", 6, 18),
-    "glm-5.3": ("max", 8, 28),
+    "glm-5.3": ("low", 8, 28),
 }
 REQUEST_SECONDS = 45
 CAMPAIGN_REVIEW_SECONDS = 50 * 60
@@ -80,16 +80,20 @@ class ReviewSession:
         if self.disabled_reason:
             return [], dict(info, status="disabled", note=self.disabled_reason)
 
-        attempts = []
-        for model in self.models[:max_attempts]:
+        attempts, attempted_candidates = [], []
+        queue = list(self.models)
+        batch = candidates
+        while queue and len(attempts) < max_attempts:
+            model = queue.pop(0)
             if time.monotonic() + REQUEST_SECONDS > review_deadline:
                 break
             if attempts and not self.can_review_extra(remaining_scenes, model=model):
                 break
             count = self.live_attempts
-            reviews, result = self._attempt(candidates, mode, model, info)
+            reviews, result = self._attempt(batch, mode, model, info)
             if self.live_attempts != count:
                 attempts.append(model)
+                attempted_candidates.append([c["candidate_id"] for c in batch])
             http_status = result.get("http_status")
             if http_status in (401, 403):
                 self.disabled_reason = "比赛网关拒绝任务凭据"
@@ -97,10 +101,20 @@ class ReviewSession:
                 self.models.remove(model)
                 if not self.models:
                     self.disabled_reason = "平台名单中的已适配模型均拒绝复核请求"
+            report = dict(result, attempted_models=attempts, attempted_candidates=attempted_candidates)
             if not result.get("retryable"):
-                return reviews, dict(result, attempted_models=attempts)
+                return reviews, report
+            if result.get("invalid_result") and len(batch) > 1:
+                size = (len(batch) + 1) // 2
+                smaller = batch[:size]
+                if all(c.get("exploration") for c in smaller):
+                    local = next((c for c in batch[size:] if not c.get("exploration")), None)
+                    if local:
+                        smaller[-1] = local
+                batch = smaller
+                queue.insert(0, model)
         if attempts:
-            return [], dict(result, attempted_models=attempts)
+            return [], report
         return [], dict(info, status="deadline")
 
     def _attempt(self, candidates, mode, model, info):
@@ -145,7 +159,8 @@ class ReviewSession:
                                 retryable=http_status in (400, 404, 422, 500, 502, 503, 504),
                                 accounted_yuan=round(self.accounted_yuan, 6), note="网关请求失败")
             if status == "invalid_result":
-                return [], dict(info, status="failed", retryable=True,
+                return [], dict(info, status="failed", retryable=True, invalid_result=True,
+                                finish_reason=response.get("finish_reason"),
                                 accounted_yuan=round(self.accounted_yuan, 6), note="模型响应格式无效")
             if status != ("mock" if mode == "mock" else "ok"):
                 raise ValueError("Invalid review result")
@@ -168,6 +183,7 @@ class ReviewSession:
                         or not isinstance(item.get("reason"), str)):
                     raise ValueError("Invalid review evidence or tactic")
             return reviews, dict(info, status=response["status"], engine="eino",
+                                 finish_reason=response.get("finish_reason"),
                                  accounted_yuan=round(self.accounted_yuan, 6),
                                  note="模拟响应，未调用真实模型" if mode == "mock" else "真实网关响应已校验")
         except subprocess.TimeoutExpired:

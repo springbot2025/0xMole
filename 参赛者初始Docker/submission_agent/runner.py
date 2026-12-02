@@ -55,9 +55,10 @@ def main():
                     analysis = apply_reviews(analysis, reviews)
                 for batch_number, info in enumerate(batches, 1):
                     attempts = ",".join(info.get("attempted_models", ())) or "-"
+                    finish = info.get("finish_reason") or "-"
                     print(f"[review] {name}: batch={batch_number}, candidates={info['candidate_count']}, "
                           f"exploration={info['exploration_count']}, outcomes={info['exploration_outcomes']}, "
-                          f"{info['status']}, models={attempts}, accounted_yuan={info['accounted_yuan']:.6f}, "
+                          f"{info['status']}, models={attempts}, finish_reason={finish}, accounted_yuan={info['accounted_yuan']:.6f}, "
                           f"elapsed={monotonic()-detected:.2f}s", file=sys.stderr)
                 prediction = analysis['prediction']
                 validate_prediction(prediction)

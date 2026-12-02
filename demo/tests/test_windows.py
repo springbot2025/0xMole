@@ -3,7 +3,7 @@ from dataclasses import replace
 
 from submission_agent.correlation import EvidenceIndex
 from submission_agent.detection import analyze
-from submission_agent.detection.windows import enrich_windows
+from submission_agent.detection.windows import correlate_windows_object_access, enrich_windows
 from submission_agent.domain import Event
 from submission_agent.scoring import HIGH_CONFIDENCE
 
@@ -62,3 +62,24 @@ class WindowsEnrichmentTests(unittest.TestCase):
             events = [root, process, child, exit_event, exit_peer, login, replace(login_peer, timestamp=audit_time)]
             self.assertEqual(set(analyze(events, [])["prediction"]["physical_id_set"]),
                              {event.physical_id for event in events})
+
+
+class WindowsObjectAccessTests(unittest.TestCase):
+    def test_object_evidence_uses_current_process_instance(self):
+        start = _record("start", "process", "windows_security", 1, EventID=4688)
+        read = _record("read", "file", "windows_security", 5, EventID=4663,
+                       AccessMask="0x1", FilePath="C:/data/report.pdf")
+        second = replace(read, physical_id="second", raw={**read.raw, "FilePath": "C:/data/backup.zip"})
+        added = []
+
+        def add(event, score, source, reason, **kwargs):
+            added.append((event.physical_id, [peer.physical_id for peer in kwargs["evidence"]]))
+
+        events = [start, read, second]
+        correlate_windows_object_access(events, EvidenceIndex(events), {"start": {"score": 0.65}}, add)
+        self.assertEqual(added, [("read", ["start", "second"])])
+        added.clear()
+        reused = _record("new", "process", "windows_security", 3, EventID=4688)
+        with_reuse = [*events, reused]
+        correlate_windows_object_access(with_reuse, EvidenceIndex(with_reuse), {"start": {"score": 0.65}}, add)
+        self.assertEqual(added, [])

@@ -16,6 +16,15 @@ from . import official_reader
 
 _PAM_ACCOUNT = re.compile(r"session (?:opened|closed) for user ([^\s(]+)")
 _LOGIN_SESSION = re.compile(r"New session (\S+) of user (\S+?)\.?$")
+_SSH_AUTH = re.compile(r"^(Accepted|Failed) \S+ for (?:invalid user )?(\S+) from (\S+) port \d+")
+_AUDIT_RECORD = re.compile(r"^type=(\w+) msg=audit\(([\d.]+):(\d+)\):")
+_AUDIT_FIELD = re.compile(r"""(?<![\w-])(\w+)=(?:"([^"]*)"|'([^']*)'|([^\s'"]+))""")
+_AUDIT_ALIASES = {
+    "terminal": "Terminal", "auid": "AuditUserId", "uid": "Uid", "ses": "AuditSession",
+    "res": "Outcome", "pid": "ProcessId", "exe": "Image", "comm": "AuditCommand",
+    "addr": "SourceIp", "acct": "User", "success": "AuditSuccess",
+    "euid": "AuditEffectiveUid", "cmd": "AuditRequestedCommand", "tty": "Terminal",
+}
 _WEB_ACCESS = re.compile(r'^(\S+) \S+ (\S+) \[([^\]]+)\] "([^\"]*)" (\d{3})')
 
 
@@ -84,6 +93,8 @@ def _fields(record: dict, location: str) -> dict:
             "DestinationPort": flat.get("DestinationPort") or flat.get("DestPort"),
         }
         flat.update(aliases)
+        if event_id == 4663 and flat.get("ObjectType") == "File":
+            flat["FilePath"] = flat.get("ObjectName")
     elif "timestamp_ms" in record:
         properties = record.get("properties", {})
         obj, action = record.get("object"), record.get("action")
@@ -137,13 +148,22 @@ def _fields(record: dict, location: str) -> dict:
         if len(parts) == 8 and re.fullmatch(r"<\d+>1", parts[0]):
             _, stamp, host, application, pid, _, _, message = parts
             flat.update(UtcTime=stamp, Computer=host, Application=application, ProcessId=pid, Message=message)
-            if application == "auditd" and (audit := re.match(r"type=(\w+) msg=audit\([\d.]+:(\d+)\):", message)):
-                flat.update(AuditType=audit[1], AuditSerial=audit[2])
-                for field, key in (("terminal", "Terminal"), ("auid", "AuditUserId"), ("uid", "Uid"),
-                                   ("ses", "AuditSession"), ("res", "Outcome")):
-                    if match := re.search(rf"(?<![\w-]){field}=([^\s'\"]+)", message):
-                        flat[key] = match[1]
-            if match := _LOGIN_SESSION.search(message):
+            if application == "auditd" and (audit := _AUDIT_RECORD.match(message)):
+                flat.update(AuditType=audit[1], AuditTime=audit[2], AuditSerial=audit[3])
+                extracted = {}
+                for match in _AUDIT_FIELD.finditer(message, audit.end()):
+                    value = match[2] or match[3] or match[4]
+                    if alias := _AUDIT_ALIASES.get(match[1]):
+                        extracted.setdefault(alias, value)
+                    elif match[1] == "msg" and value:
+                        for nested in _AUDIT_FIELD.finditer(value):
+                            if alias := _AUDIT_ALIASES.get(nested[1]):
+                                extracted.setdefault(alias, nested[2] or nested[3] or nested[4])
+                flat.update(extracted)
+            if application == "sshd" and (auth := _SSH_AUTH.match(message)):
+                flat.update(User=auth[2], SourceIp=auth[3], SessionType="authentication",
+                            Outcome="success" if auth[1] == "Accepted" else "failure")
+            elif match := _LOGIN_SESSION.search(message):
                 flat.update(SessionId=match[1], User=match[2], SessionType="open")
             elif match := _PAM_ACCOUNT.search(message):
                 flat.update(User=match[1], SessionType="open" if "session opened" in message else "close")
@@ -167,6 +187,8 @@ def _event(physical_id: str, filepath: str, line: int, original: dict) -> Event:
     kind = {1: "process", 4688: "process", 3: "network", 5156: "network",
             5: "process_exit", 4689: "process_exit", 4624: "session", 4625: "session",
             4634: "session", 4647: "session"}.get(event_id, "other")
+    if event_id == 4663 and fields.get("FilePath"):
+        kind = "file"
     if source == "ecar":
         kind = {"USER_SESSION": "session", "FILE": "file", "MODULE": "module",
                 "REGISTRY": "registry", "THREAD": "thread"}.get(fields.get("object"), kind)
@@ -194,7 +216,7 @@ _REVIEW_FIELDS = (
     "query", "qtype_name", "QueryName", "QueryResults", "established", "server_name", "certificate.subject", "certificate.issuer",
     "service", "duration", "orig_bytes", "resp_bytes", "Message", "ProcessId", "ParentProcessId",
     "SourceIp", "SourcePort", "DestinationIp", "DestinationPort", "Protocol",
-    "User", "SessionId", "LogonId", "Computer",
+    "User", "Outcome", "AuditType", "AuditSession", "AccessMask", "SessionId", "LogonId", "Computer",
 )
 
 

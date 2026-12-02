@@ -20,23 +20,30 @@ BINARY = ROOT / "go_review/bin/mole-review"
 class GatewayTests(unittest.TestCase):
     def invoke(self, unknown_id=False, with_usage=True, status=200, usage_override=None,
                invalid_json=False, try_next=False, run_submission=False, context_only=False, fenced_json=False,
-               models=("deepseek-v4.1-flash",), status_by_model=None):
+               models=("deepseek-v4.1-flash",), status_by_model=None, truncate_first=False):
         requests = []
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append((self.path, body))
-                review = {"candidate_id": "pr-1", "decision": "support", "tactics": ["TA0002"],
-                          "evidence_ids": ["invented" if unknown_id else "pr-1"], "reason": "supplied evidence"}
-                if run_submission:
-                    review.update(candidate_id="pr-demo-002", tactics=["TA0011"], evidence_ids=["pr-demo-002"])
-                if context_only:
-                    review["evidence_ids"] = ["pr-linked"]
-                content = "invalid JSON" if invalid_json else json.dumps({"reviews": [review]})
+                inputs = json.loads(body["messages"][1]["content"])
+                target = "pr-demo-002" if run_submission else "pr-1"
+                replies = []
+                for i, candidate in enumerate(inputs, 1):
+                    if candidate["physical_id"] != target:
+                        replies.append({"i": i, "d": "uncertain"})
+                        continue
+                    quote = "Linked=only" if context_only else candidate["summary"].split(" | ")[-1]
+                    replies.append({"i": len(inputs) + 1 if unknown_id else i, "d": "support",
+                                    "t": ["TA0011" if run_submission else "TA0002"],
+                                    "q": quote, "r": "supplied evidence"})
+                truncated = truncate_first and len(requests) == 1
+                content = "invalid JSON" if invalid_json or truncated else json.dumps({"reviews": replies})
                 if fenced_json:
                     content = f"```json\n{content}\n```"
-                result = {"choices": [{"message": {"content": content}}]}
+                result = {"choices": [{"message": {"content": content},
+                                       "finish_reason": "length" if truncated else "stop"}]}
                 if with_usage:
                     result["usage"] = {"prompt_tokens": 100, "completion_tokens": 20}
                 if usage_override is not None:
@@ -57,7 +64,7 @@ class GatewayTests(unittest.TestCase):
                    "OPENAI_API_KEY": "local-test-key", "OPENAI_MODEL": json.dumps(models),
                    "MOLE_VERIFIED_TOKEN_LIMITS": "1"}
             candidate = {"candidate_id": "pr-1", "physical_id": "pr-1", "evidence_ids": ["pr-1"],
-                         "tactics": ["TA0002"], "reasons": ["synthetic"]}
+                         "tactics": ["TA0002"], "reasons": ["synthetic"], "summary": "Image=test.exe"}
             if context_only:
                 candidate["evidence_ids"].append("pr-linked")
             with patch.dict(os.environ, env):
@@ -71,7 +78,11 @@ class GatewayTests(unittest.TestCase):
                         self.assertEqual((answer / "done.txt").stat().st_size, 0)
                         prediction = json.loads((answer / "SYNTHETIC/predict.json").read_text())
                         return requests, session, prediction
-                reviews, info = session.review([candidate], "live")
+                batch = [candidate]
+                if truncate_first:
+                    batch.extend(dict(candidate, candidate_id=f"pr-{i}", physical_id=f"pr-{i}",
+                                      evidence_ids=[f"pr-{i}"]) for i in (2, 3, 4))
+                reviews, info = session.review(batch, "live")
                 if try_next:
                     next_reviews, next_info = session.review([candidate], "live")
                     self.assertEqual((next_reviews, next_info["status"]), ([], "disabled"))
@@ -94,7 +105,7 @@ class GatewayTests(unittest.TestCase):
 
     def test_support_cannot_cite_only_the_linked_record(self):
         _, _, reviews, info = self.invoke(context_only=True)
-        self.assertEqual((reviews, info["status"]), ([], "failed"))
+        self.assertEqual((reviews[0]["decision"], info["status"]), ("uncertain", "ok"))
 
     def test_supported_models_use_their_own_effort_and_prices(self):
         profiles = {
@@ -107,7 +118,8 @@ class GatewayTests(unittest.TestCase):
                 requests, session, _, info = self.invoke(models=(model, "hy4-flash"))
                 self.assertEqual(info["status"], "ok")
                 self.assertEqual(len(requests), 1)
-                self.assertEqual((requests[0][1]["model"], requests[0][1]["reasoning_effort"]), (model, "max"))
+                self.assertEqual((requests[0][1]["model"], requests[0][1]["reasoning_effort"]),
+                                 (model, "low" if model.startswith("glm-") else "max"))
                 self.assertAlmostEqual(session.accounted_yuan, cost)
 
     def test_incompatible_primary_falls_back_within_submission(self):
@@ -116,7 +128,7 @@ class GatewayTests(unittest.TestCase):
             status_by_model={"deepseek-v4.1-flash": 400}, run_submission=True,
         )
         self.assertEqual([(body["model"], body["reasoning_effort"]) for _, body in requests],
-                         [("deepseek-v4.1-flash", "max"), ("glm-5.3-flash", "max")])
+                         [("deepseek-v4.1-flash", "max"), ("glm-5.3-flash", "low")])
         self.assertNotIn("deepseek-v4.1-flash", session.models)
         self.assertEqual((session.live_attempts, session.usage_reports), (2, 1))
         self.assertAlmostEqual(session.accounted_yuan, .032136)
@@ -150,6 +162,13 @@ class GatewayTests(unittest.TestCase):
         _, session, reviews, info = self.invoke(invalid_json=True)
         self.assertEqual((reviews, info["status"]), ([], "failed"))
         self.assertAlmostEqual(session.accounted_yuan, .00036)
+
+    def test_truncated_response_retries_smaller_batch_with_same_model(self):
+        requests, session, reviews, info = self.invoke(truncate_first=True)
+        self.assertEqual([len(json.loads(body["messages"][1]["content"])) for _, body in requests], [4, 2])
+        self.assertEqual(info["attempted_models"], ["deepseek-v4.1-flash"] * 2)
+        self.assertEqual(info["attempted_candidates"], [["pr-1", "pr-2", "pr-3", "pr-4"], ["pr-1", "pr-2"]])
+        self.assertEqual((len(reviews), info["status"], session.usage_reports), (2, "ok", 2))
 
     def test_reported_token_overrun_disables_further_live_calls(self):
         requests, session, reviews, info = self.invoke(

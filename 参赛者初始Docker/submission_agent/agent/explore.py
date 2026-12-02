@@ -1,6 +1,7 @@
 """Sample recorded behavior when local detection yields little evidence."""
 
 from ..correlation import PROCESS_LIFECYCLE, EvidenceIndex, host, image, number, process_identity
+from ..detection.linux_audit import web_behavior
 from ..detection.windows import registry_change
 from ..detection.zeek_connections import connection_behavior
 from ..scoring import CORRELATION_SECONDS
@@ -20,6 +21,9 @@ def exploration_candidates(events, known_ids, limit=12):
             priority = 3
         elif event.event_type in ("process_access", "module", "registry", "shell") or raw.get("EventID") in (7, 10, 11, 13):
             priority = 2
+        elif raw.get("AuditType") in ("EXECVE", "USER_LOGIN", "USER_START") or (
+                raw.get("EventID") == 4663 and raw.get("FilePath")):
+            priority = 1
         elif (event.command_line or raw.get("Request") or raw.get("query")
               or event.dst_ip or (event.event_type == "session" and raw.get("Outcome"))):
             priority = 1
@@ -38,6 +42,20 @@ def exploration_candidates(events, known_ids, limit=12):
                 "cmd.exe", "powershell.exe", "pwsh.exe", "cscript.exe", "wscript.exe") else 1
             window = (event.timestamp or "")[:16]
             key = (source, machine, behavior, window, process_identity(event))
+        elif event.event_type == "web" and (request := web_behavior(event)):
+            behavior = "web"
+            key = (source, machine, behavior, (event.timestamp or "")[:16], raw.get("SourceIp"), request)
+        elif raw.get("AuditType"):
+            behavior = raw["AuditType"]
+            key = (source, machine, behavior, (event.timestamp or "")[:16],
+                   raw.get("AuditSession"), raw.get("Image") or raw.get("AuditCommand"))
+        elif raw.get("SessionType") == "authentication":
+            behavior = "authentication"
+            key = (source, machine, behavior, (event.timestamp or "")[:16],
+                   raw.get("Outcome"), raw.get("SourceIp"))
+        elif raw.get("EventID") == 4663:
+            behavior = "file"
+            key = (source, machine, behavior, (event.timestamp or "")[:16], raw.get("ProcessId"))
         else:
             key = (source, machine, behavior, hour)
         rank = (-priority, event.filepath, event.linenumber)
