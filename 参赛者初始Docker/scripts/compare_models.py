@@ -20,20 +20,22 @@ PRICE = {"glm-5.3": (8.0, 28.0), "glm-5.3-flash": (0.8, 2.8), "deepseek-v4.1-fla
 EFFORT = {"glm-5.3": "low", "glm-5.3-flash": "low", "deepseek-v4.1-flash": "none"}
 
 SYSTEM = (
-    "You are a SOC analyst reviewing log records from one incident scenario. For each candidate decide "
-    "whether the record is part of attacker activity (decision: support) or benign administration "
-    "(decision: exclude); use uncertain only when the summary alone is truly insufficient. Also give the "
-    "ATT&CK tactic id (TA0001 initial access, TA0002 execution, TA0003 persistence, TA0004 privilege escalation, "
-    "TA0005 defense evasion, TA0006 credential access, TA0007 discovery, TA0008 lateral movement, "
-    "TA0009 collection, TA0010 exfiltration, TA0011 command and control, TA0042 resource development, "
-    "TA0043 reconnaissance) best demonstrated by the record itself. Answer with ONLY a JSON object: "
-    '{"reviews":[{"candidate_id":..., "decision":"support|exclude|uncertain", "tactics":["TAxxxx"], "reason":"<12 words max"}]}. '
+    "You are a SOC analyst. The pipeline has already correlated each candidate with other logs in the same "
+    "incident; treat local_reasons and linked_evidence as facts established by correlation, not as guesses. Attackers "
+    "routinely disguise tooling as maintenance scripts, health checks and service binaries, so a plausible name or "
+    "systemd parent does NOT clear a record. A process that connects to an external IP through a self-signed certificate, "
+    "executes a file written shortly before by another service, or appears in the same session as other alerted records "
+    "is attacker activity. Decide support/exclude per candidate and give the best ATT&CK TA id "
+    "(TA0001 initial access, TA0002 execution, TA0003 persistence, TA0004 privilege escalation, TA0005 defense evasion, "
+    "TA0006 credential access, TA0007 discovery, TA0008 lateral movement, TA0009 collection, TA0010 exfiltration, "
+    "TA0011 command and control). Answer ONLY JSON: "
+    '{"reviews":[{"candidate_id":...,"decision":"support|exclude|uncertain","tactics":["TAxxxx"],"reason":"<15 words"}]}. '
     "No markdown, no commentary."
 )
 
 
 def call(model, batch, timeout=120):
-    body = {"model": model, "reasoning_effort": EFFORT[model], "max_tokens": 2000,
+    body = {"model": model, "reasoning_effort": EFFORT[model], "max_tokens": 4000,
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": json.dumps(batch, ensure_ascii=False)}]}
     req = urllib.request.Request(os.environ["OPENAI_BASE_URL"].rstrip("/") + "/chat/completions",
                                  data=json.dumps(body).encode(), method="POST",
@@ -56,11 +58,11 @@ def call(model, batch, timeout=120):
 
 
 def to_entry(c):
-    e = {"candidate_id": c["physical_id"], "summary": c["summary"]}
+    e = {"candidate_id": c["physical_id"], "summary": c["summary"][:300], "local_reasons": c["reasons"][:3]}
     if c.get("zircolite"):
-        e["sigma"] = [r.get("title") or r.get("rule_title") or r.get("name") for r in c["zircolite"]][:3]
+        e["sigma_rules"] = [r.get("title") or r.get("rule_title") or r.get("name") for r in c["zircolite"]][:3]
     if c.get("context"):
-        e["linked"] = c["context"][0]
+        e["linked_evidence"] = c["context"][0]
     return e
 
 
@@ -105,7 +107,7 @@ def main():
     ap.add_argument("--output", required=True)
     ap.add_argument("--models", default="glm-5.3,glm-5.3-flash")
     ap.add_argument("--top", type=int, default=10)
-    ap.add_argument("--extra", type=int, default=20)
+    ap.add_argument("--extra", type=int, default=10)
     ap.add_argument("--scenes", default="")
     args = ap.parse_args()
     out = Path(args.output)
@@ -145,10 +147,11 @@ def main():
             print(f"{model}: no successful runs"); continue
         accs = [r["accuracy_on_decided"] for r in runs if r["accuracy_on_decided"] is not None]
         tas = [r["ta_accuracy"] for r in runs if r["ta_accuracy"]]
-        print(f"{model:18s} runs={len(runs)} in/scene={statistics.mean(r['input'] for r in runs):.0f} "
+        fmt=lambda v: f"{v:.3f}" if v is not None else "n/a"
+        print(f"{model:16s} runs={len(runs)} in/scene={statistics.mean(r['input'] for r in runs):.0f} "
               f"out/scene={statistics.mean(r['output'] for r in runs):.0f} sec/scene={statistics.mean(r['seconds'] for r in runs):.1f} "
-              f"¥/scene={statistics.mean(r['cost_yuan'] for r in runs):.4f} ¥/21 scenes={21 * statistics.mean(r['cost_yuan'] for r in runs):.3f} "
-              f"acc={statistics.mean(accs) if accs else None:.3f} ta_acc={statistics.mean(tas) if tas else float('nan'):.3f}")
+              f"¥/scene={statistics.mean(r['cost_yuan'] for r in runs):.4f} ¥/21={21 * statistics.mean(r['cost_yuan'] for r in runs):.3f} "
+              f"acc={fmt(statistics.mean(accs) if accs else None)} ta_acc={fmt(statistics.mean(tas) if tas else None)}")
     (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
 
 

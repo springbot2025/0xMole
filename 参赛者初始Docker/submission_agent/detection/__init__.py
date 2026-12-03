@@ -10,14 +10,9 @@ from ..correlation import EvidenceIndex, host, image, process_identity, same_acc
 from ..domain import Event
 from ..scoring import HIGH_CONFIDENCE, MINIMUM_EVIDENCE, CORRELATION_SECONDS, select_candidates
 from .linux import linux_process_exit, linux_tls_anchor, local_launch_peers
-from .rarity import rarity_seeds
 from .windows import enrich_windows
 
 _LOCAL_PATHS = ("/usr/local/bin/", "/usr/local/sbin/", "/tmp/", "/var/tmp/", "/dev/shm/")
-# Minimum score a candidate needs before structural correlation expands from it.
-# Any candidate at or above this may seed structural correlation; expansion from sub-threshold seeds
-# is capped just below the selection threshold (see add()).
-SEED_THRESHOLD = 0.60
 _SHELLS = {"bash", "sh", "dash", "zsh", "fish", "ksh"}
 _INTERPRETERS = {"cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe"}
 # Positive DLL basenames from Sigma 4fc0deee-0057-4998-ab31-d24e46e0aba4,
@@ -79,19 +74,14 @@ def _public_address(value):
         return False
 
 
-def analyze(events: list[Event], hits: list[dict], *, correlate=True, coverage=True, threshold=MINIMUM_EVIDENCE,
-            fixed_rules=True, rarity=True) -> dict:
+def analyze(events: list[Event], hits: list[dict], *, correlate=True, coverage=True, threshold=MINIMUM_EVIDENCE) -> dict:
     event_by_id = {event.physical_id: event for event in events}
     candidates = {}
 
-    def add(event, score, source, reason, *, tactics=(), action=None, evidence=(), seed_score=None):
+    def add(event, score, source, reason, *, tactics=(), action=None, evidence=()):
         pid = event.physical_id
         if action is None:
             action = f"execute:{host(event)}:{event.process_key or pid}"
-        # Records expanded from a seed below the selection threshold stay below it too: they are
-        # kept in the pool with their correlation facts for review, never submitted on their own.
-        if seed_score is not None and seed_score < threshold:
-            score = min(score, threshold - 0.01)
         c = candidates.setdefault(pid, {"candidate_id": pid, "physical_id": pid, "score": score,
                                         "source": source, "tactics": [], "evidence_ids": [pid],
                                         "reasons": [], "action_id": action})
@@ -106,18 +96,10 @@ def analyze(events: list[Event], hits: list[dict], *, correlate=True, coverage=T
         if event is None:
             raise ValueError("Zircolite returned an ID outside the scenario index")
         score, tactic = _RULES.get(hit["rule_id"], (0.62, None))
-        if not fixed_rules:
-            score, tactic = 0.62, None
         add(event, score, "zircolite", f"Sigma {hit['rule_id']}: {hit['title']}",
             tactics=[tactic] if tactic else hit["tactics"])
 
     shapes = Counter(_process_shape(e) for e in events if e.event_type == "process")
-    # Images that are rare on their host: the scenario-relative replacement for a hard-coded
-    # "unusual directory" list, so tooling dropped in any directory still counts as rare.
-    host_images = Counter()
-    for e in events:
-        if e.event_type == "process" and host(e):
-            host_images[host(e), image(e.raw.get("Image")).rsplit("/", 1)[-1]] += 1
     ps_seeds = set()
     interactive = []
     local = []
@@ -125,33 +107,24 @@ def analyze(events: list[Event], hits: list[dict], *, correlate=True, coverage=T
         if event.event_type != "process":
             continue
         shape = _process_shape(event)
-        if fixed_rules and (reason := _powershell(event)):
+        if reason := _powershell(event):
             ps_seeds.add(event.physical_id)
             if event.physical_id not in candidates:
                 add(event, 0.62, "python_supplement", reason, tactics=["TA0002"])
-        if fixed_rules and event.physical_id not in candidates and (kind := _windows_context(event)):
+        if event.physical_id not in candidates and (kind := _windows_context(event)):
             add(event, 0.65, "python_supplement", f"Windows 进程来源：{kind}", tactics=["TA0002"])
         if shape[2].rsplit("/", 1)[-1] in _SHELLS and shape[1].startswith("/") and shapes[shape] <= 2:
             interactive.append(event)
-            rare = host_images[host(event), shape[1].rsplit("/", 1)[-1]] <= 3
-            if (rare or shape[1].startswith(_LOCAL_PATHS)) and event.parent_process_key:
+            if shape[1].startswith(_LOCAL_PATHS) and event.parent_process_key:
                 local.append(event)
-                if fixed_rules and event.physical_id not in candidates:
+                if event.physical_id not in candidates:
                     add(event, 0.65, "python_supplement", "交互 shell 启动少见的本地程序", tactics=["TA0002"])
-
-    if rarity:
-        # Scenario-relative seeds: they do not depend on any value tuned on a training set.
-        index = EvidenceIndex(events)
-        for pid, marks in rarity_seeds(events, index).items():
-            event = event_by_id[pid]
-            for score, reason, tactic in marks:
-                add(event, score, "rarity", reason, tactics=[tactic] if tactic else ())
 
     if correlate:
         for pid, peer in local_launch_peers(local).items():
             add(event_by_id[pid], 0.83, "process_correlation", "同一账户和 shell 在一小时内启动同目录的多种少见本地程序",
                 tactics=["TA0002"], evidence=[peer])
-        _correlate(events, event_by_id, candidates, ps_seeds, interactive, {e.physical_id for e in local}, add, threshold)
+        _correlate(events, event_by_id, candidates, ps_seeds, interactive, {e.physical_id for e in local}, add)
     result = sorted(candidates.values(), key=lambda c: c["physical_id"])
     for c in result:
         event = event_by_id[c["physical_id"]]
@@ -175,9 +148,9 @@ def analyze(events: list[Event], hits: list[dict], *, correlate=True, coverage=T
             "candidates": result, "selection": selection}
 
 
-def _correlate(events, event_by_id, candidates, ps_seeds, interactive, local_ids, add, threshold=MINIMUM_EVIDENCE):
+def _correlate(events, event_by_id, candidates, ps_seeds, interactive, local_ids, add):
     index = EvidenceIndex(events)
-    windows = _windows_artifacts(events, event_by_id, candidates, index, add, threshold)
+    windows = _windows_artifacts(events, event_by_id, candidates, index, add)
     endpoint_flows = [e for e in events if e.event_type == "network" and e.hostname and e.dst_ip]
     destinations = Counter((host(e), e.dst_ip) for e in endpoint_flows)
     for event in endpoint_flows:
@@ -216,7 +189,7 @@ def _correlate(events, event_by_id, candidates, ps_seeds, interactive, local_ids
         if event.parent_process_key:
             children[host(event), event.parent_process_key.rsplit(":", 1)[-1].lower()].append(event)
     for c in list(candidates.values()):
-        if c["score"] < SEED_THRESHOLD:
+        if c["score"] < 0.82:
             continue
         seed = event_by_id[c["physical_id"]]
         start = timestamp(seed)
@@ -236,15 +209,15 @@ def _correlate(events, event_by_id, candidates, ps_seeds, interactive, local_ids
                 matched = bool(peers) and seed.physical_id in windows
                 add(end, HIGH_CONFIDENCE if matched else 0.79, "process_correlation",
                     "相同进程实例的退出事件", action=end_action,
-                    tactics=c["tactics"], evidence=[seed, *peers], seed_score=None if matched else c["score"])
+                    tactics=c["tactics"], evidence=[seed, *peers])
                 for related in peers:
                     add(related, HIGH_CONFIDENCE if matched else 0.77, "process_correlation", "同主机 PID、镜像与时间的退出佐证",
-                        action=end_action, evidence=[end, seed], seed_score=None if matched else c["score"])
+                        action=end_action, evidence=[end, seed])
         # A login or parent is context for a confirmed seed. It does not seed expansion itself.
         login = _related_login(seed, index, start)
         if login:
             session_action = f"session:{host(login)}:{login.physical_id}"
-            add(login, 0.82, "session_correlation", "主机和会话标识一致，且登录先于可疑进程", seed_score=c["score"],
+            add(login, 0.82, "session_correlation", "主机和会话标识一致，且登录先于可疑进程",
                 action=session_action, evidence=[seed])
             user = login.raw.get("User")
             auth_time = timestamp(login)
@@ -257,14 +230,10 @@ def _correlate(events, event_by_id, candidates, ps_seeds, interactive, local_ids
                             and (not syslog.raw.get("SessionId") or not ecar.raw.get("SessionId")
                                  or str(syslog.raw["SessionId"]) == str(ecar.raw["SessionId"]))
                             and (t := timestamp(auth)) is not None and abs(t - auth_time) <= 5):
-                        # Two sources agreeing on a logon is strong, but only when the seed process is itself
-                        # above the selection threshold; otherwise the logon is still just context.
-                        confirmed = c["score"] >= threshold
-                        cap = None if confirmed else c["score"]
                         add(login, HIGH_CONFIDENCE, "session_correlation", "会话登录得到另一审计来源确认",
-                            action=session_action, evidence=[seed, auth], seed_score=cap)
+                            action=session_action, evidence=[seed, auth])
                         add(auth, HIGH_CONFIDENCE, "session_correlation", "同主机同账户的跨源登录佐证",
-                            action=session_action, evidence=[login, seed], seed_score=cap)
+                            action=session_action, evidence=[login, seed])
         if not linux:
             continue
         child = seed
@@ -278,17 +247,17 @@ def _correlate(events, event_by_id, candidates, ps_seeds, interactive, local_ids
             if len(parents) != 1:
                 break
             parent = parents[0]
-            add(parent, 0.76, "process_correlation", "可疑进程的有标识父进程", evidence=[seed], seed_score=c["score"])
+            add(parent, 0.76, "process_correlation", "可疑进程的有标识父进程", evidence=[seed])
             if child is seed:
                 for sibling in children[key]:
                     if sibling is not seed and same_account(seed, sibling) and (t := timestamp(sibling)) is not None and abs(t - start) <= 120:
-                        add(sibling, 0.76, "process_correlation", "同一 shell 的邻近少见进程", seed_score=c["score"],
+                        add(sibling, 0.76, "process_correlation", "同一 shell 的邻近少见进程",
                             tactics=["TA0002"], evidence=[seed, parent])
             child = parent
     for c in tuple(candidates.values()):
         if c["score"] >= MINIMUM_EVIDENCE and (end := linux_process_exit(event_by_id[c["physical_id"]], index)):
             add(end, 0.79, "process_correlation", "同一 Linux 进程实例的退出记录",
-                action=c["action_id"] + ":exit", evidence=[event_by_id[c["physical_id"]]], seed_score=c["score"])
+                action=c["action_id"] + ":exit", evidence=[event_by_id[c["physical_id"]]])
     enrich_windows(events, event_by_id, candidates, index, windows, add)
 
 
@@ -306,7 +275,7 @@ def _related_login(seed, index, when):
     return max(matches.values(), default=(None, None), key=lambda pair: pair[0])[1]
 
 
-def _windows_artifacts(events, event_by_id, candidates, index, add, threshold=MINIMUM_EVIDENCE):
+def _windows_artifacts(events, event_by_id, candidates, index, add):
     writes, loads = defaultdict(list), defaultdict(list)
     for event in events:
         fields = event.raw
@@ -324,9 +293,7 @@ def _windows_artifacts(events, event_by_id, candidates, index, add, threshold=MI
 
     def confirm(seed, reason, evidence):
         windows[seed.physical_id] = seed
-        prior = candidates.get(seed.physical_id, {}).get("score", 0.0)
-        add(seed, 0.92, "artifact_correlation", reason, tactics=["TA0002"], evidence=evidence,
-            seed_score=None if prior >= threshold else prior)
+        add(seed, 0.92, "artifact_correlation", reason, tactics=["TA0002"], evidence=evidence)
 
     for c in tuple(candidates.values()):
         seed = event_by_id[c["physical_id"]]
@@ -373,23 +340,23 @@ def _windows_artifacts(events, event_by_id, candidates, index, add, threshold=MI
             if raw.get("SourceType") == "sysmon":
                 if _sideload_evidence(event) and index.owner(event) is seed:
                     path = image(raw.get("ImageLoaded"))
-                    add(event, 0.78, "artifact_correlation", "已获佐证进程加载同目录系统 DLL", seed_score=candidates[seed.physical_id]["score"],
+                    add(event, 0.78, "artifact_correlation", "已获佐证进程加载同目录系统 DLL",
                         action=f"{action}:MODULE:{path}", evidence=[seed])
                 elif (raw.get("EventID") == 11
                       and image(seed.raw.get("Image")).rsplit("/", 1)[-1] in _INTERPRETERS
                       and (path := image(raw.get("TargetFilename"))).endswith((".bat", ".cmd", ".ps1", ".vbs", ".js", ".wsf"))
                       and index.owner(event) is seed):
-                    add(event, 0.77, "artifact_correlation", "已获文件关联佐证的解释器创建脚本", seed_score=candidates[seed.physical_id]["score"],
+                    add(event, 0.77, "artifact_correlation", "已获文件关联佐证的解释器创建脚本",
                         action=f"{action}:FILE:{path}", evidence=[seed])
             if raw.get("SourceType") == "ecar" and (raw.get("object") == "FILE" or raw.get("object") == "MODULE"):
                 path = image(raw.get("FilePath"))
                 if path and index.owner(event) is seed:
-                    add(event, 0.77, "artifact_correlation", "已获佐证进程的文件或模块活动", seed_score=candidates[seed.physical_id]["score"],
+                    add(event, 0.77, "artifact_correlation", "已获佐证进程的文件或模块活动",
                         action=f"{action}:{raw['object']}:{path}", evidence=[seed])
         for child in index.by_parent.get(process_identity(seed), ()):
             if (image(child.raw.get("Image")).rsplit("/", 1)[-1] in _INTERPRETERS
                     and (t := timestamp(child)) is not None and 0 <= t - timestamp(seed) <= CORRELATION_SECONDS):
-                add(child, 0.83, "process_correlation", "已获佐证进程启动的后续解释器", seed_score=candidates[seed.physical_id]["score"],
+                add(child, 0.83, "process_correlation", "已获佐证进程启动的后续解释器",
                     tactics=["TA0002"], evidence=[seed])
                 windows[child.physical_id] = child
     for seed in windows.values():

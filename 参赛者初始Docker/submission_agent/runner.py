@@ -8,7 +8,7 @@ import sys
 from .data_pipeline import load_scenario
 from .detection import analyze
 from .adapters.zircolite import run_zircolite
-from .agent.review import apply_reviews, review_candidates
+from .agent.review import apply_reviews, attach_rarity_seeds, review_candidates, scenario_context
 from .agent.reviewer import ReviewSession
 from .submission.answers import _discover_scenarios, _write_prediction, validate_prediction
 
@@ -46,9 +46,19 @@ def main():
                     print(f"[runner] {name}: {engine['reason']}", file=sys.stderr)
                 matched = monotonic()
                 analysis = analyze(events, hits)
+                if os.environ.get('MOLE_RARITY', '1') == '1':
+                    attach_rarity_seeds(events, analysis)
                 detected = monotonic()
                 if not reviewer.disabled_reason and min(reviewer.started + 50 * 60, deadline - reserve) - detected >= 20:
-                    reviews, info = reviewer.review(review_candidates(events, analysis), 'live')
+                    reviews, info = [], {'status': 'no_candidates'}
+                    context = scenario_context(events, analysis)
+                    for batch in review_candidates(events, analysis):
+                        if min(reviewer.started + 50 * 60, deadline - reserve) - monotonic() < 20:
+                            break
+                        part, info = reviewer.review(batch, 'live', context)
+                        reviews.extend(part)
+                        if info['status'] in ('disabled', 'budget_exhausted'):
+                            break
                     if reviews:
                         analysis = apply_reviews(analysis, reviews)
                     print(f"[review] {name}: {info['status']}, accounted_yuan={info['accounted_yuan']:.6f}, "

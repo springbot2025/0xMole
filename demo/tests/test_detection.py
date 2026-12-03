@@ -166,11 +166,14 @@ class DetectionTests(unittest.TestCase):
             ]
         ]
         analysis = {"candidates": candidates, "selection": {"thresholds": {"minimum_evidence": 0.75}}}
-        batch = review_candidates(events, analysis)
-        self.assertEqual([c["physical_id"] for c in batch], ["untagged", *ids[:5]])
-        self.assertEqual(batch[0]["evidence_ids"], ["untagged", "cross"])
-        self.assertIn("source=zeek", batch[0]["context"]["summary"])
-        self.assertEqual(batch[2]["evidence_ids"], [ids[1], "same"])
+        batches = review_candidates(events, analysis)
+        batch = [c for b in batches for c in b]
+        # Highest local score first; a cross-source link breaks ties.
+        self.assertEqual([c["physical_id"] for c in batch], [ids[0], *ids[1:], "untagged", "below-threshold"])
+        self.assertEqual(batch[0]["evidence_ids"], [ids[0], "cross"])
+        self.assertIn("source=zeek", batch[0]["linked_evidence"]["summary"])
+        self.assertEqual(batch[1]["evidence_ids"], [ids[1], "same"])
+        self.assertTrue(all(len(b) <= 10 for b in batches))
 
     def test_uncertain_review_keeps_prediction(self):
         original = analyze([event("pr-seed"), network()], [])
