@@ -9,8 +9,17 @@ from .data_pipeline import load_scenario
 from .detection import analyze
 from .adapters.zircolite import run_zircolite
 from .agent.review import apply_reviews, review_scene
+from .agent.context import scene_context
 from .agent.reviewer import CAMPAIGN_REVIEW_SECONDS, ReviewSession
+from .agent.tactics import apply_tactic_labels, label_tactics
 from .submission.answers import _discover_scenarios, _write_prediction, validate_prediction
+
+
+def _verification(info):
+    check = info.get("verification")
+    if not check:
+        return "-"
+    return f"{check.get('model', '-')}:{check['status']}:{check.get('agreed', 0)}/{check.get('checked', 0)}"
 
 
 def main():
@@ -51,11 +60,18 @@ def main():
                 local_prediction = analysis['prediction']
                 detected = monotonic()
                 review_deadline = min(reviewer.started + CAMPAIGN_REVIEW_SECONDS, deadline - reserve)
+                scene = None if reviewer.disabled_reason else scene_context(events, analysis)
                 reviews, batches = review_scene(events, analysis, reviewer, 'live',
                                                 rule_hits=len(hits), deadline=review_deadline,
-                                                remaining_scenes=len(scenarios) - position)
+                                                remaining_scenes=len(scenarios) - position, scene=scene)
                 if reviews:
                     analysis = apply_reviews(analysis, reviews)
+                tactic_reviews, tactic_info = label_tactics(events, analysis, reviewer, 'live', scene=scene,
+                                                            deadline=review_deadline,
+                                                            remaining_scenes=len(scenarios) - position)
+                added_tactics = 0
+                if tactic_reviews:
+                    analysis, added_tactics = apply_tactic_labels(analysis, tactic_reviews)
                 glm_reviewed = any(info['status'] == 'ok' and info.get('model', '').startswith('glm-')
                                    for info in batches)
                 glm_scenes += glm_reviewed
@@ -66,8 +82,14 @@ def main():
                     print(f"[review] {name}: batch={batch_number}, candidates={info['candidate_count']}, "
                           f"exploration={info['exploration_count']}, outcomes={info['exploration_outcomes']}, "
                           f"{info['status']}, models={attempts}, decisions={info['decision_counts']}, "
+                          f"verification={_verification(info)}, "
                           f"finish_reason={finish}, accounted_yuan={info['accounted_yuan']:.6f}, "
                           f"elapsed={monotonic()-detected:.2f}s", file=sys.stderr)
+                if tactic_info:
+                    print(f"[tactics] {name}: candidates={tactic_info['candidate_count']}, {tactic_info['status']}, "
+                          f"models={','.join(tactic_info.get('attempted_models', ())) or '-'}, "
+                          f"verification={_verification(tactic_info)}, added={added_tactics}, "
+                          f"accounted_yuan={reviewer.accounted_yuan:.6f}", file=sys.stderr)
                 prediction = analysis['prediction']
                 validate_prediction(prediction)
                 _write_prediction(answer / name / 'predict.json', prediction)

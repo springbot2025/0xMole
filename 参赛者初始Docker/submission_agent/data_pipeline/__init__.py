@@ -210,26 +210,70 @@ def _event(physical_id: str, filepath: str, line: int, original: dict) -> Event:
 
 
 _REVIEW_FIELDS = (
-    "EventID", "object", "action", "RegistryValue", "RegistryKey", "RegistryData",
+    "AuditArgs", "EventID", "object", "action", "RegistryValue", "RegistryKey", "RegistryData",
     "ImageLoaded", "FilePath", "TargetFilename",
     "Image", "SourceImage", "TargetImage", "GrantedAccess", "ParentImage",
-    "CommandLine", "ShellContext", "Request", "StatusCode", "method", "uri", "status_code",
+    "CommandLine", "AuditRequestedCommand", "ShellContext", "Request", "StatusCode", "method", "uri", "status_code",
     "query", "qtype_name", "QueryName", "QueryResults", "established", "server_name", "certificate.subject", "certificate.issuer",
     "service", "duration", "orig_bytes", "resp_bytes", "Message", "ProcessId", "ParentProcessId",
     "SourceIp", "SourcePort", "DestinationIp", "DestinationPort", "Protocol",
-    "User", "Outcome", "AuditType", "AuditSession", "AccessMask", "SessionId", "LogonId", "Computer",
+    "User", "Uid", "AuditUserId", "AuditCommand", "Application", "Outcome", "AuditType", "AuditSession",
+    "AccessMask", "SessionId", "LogonId", "Computer",
 )
+# Free-text fields that carry most of the behavior and deserve a longer excerpt.
+_LONG_REVIEW_FIELDS = {"AuditArgs", "CommandLine", "AuditRequestedCommand", "Message", "Request", "RegistryData"}
+_AUDIT_ARG = re.compile(r"""(?<![\w-])a(\d+)=(?:"([^"]*)"|(\S+))""")
+_AUDIT_PROCTITLE = re.compile(r"(?<![\w-])proctitle=(?:\"([^\"]*)\"|(\S+))")
+_HEX_TEXT = re.compile(r"(?:[0-9A-Fa-f]{2}){2,}")
 
 
-def event_review_summary(event: Event, *, max_bytes=450) -> str:
+def _audit_text(value: str | None) -> str | None:
+    """Decode auditd hex-encoded strings; quoted or non-hex values are already literal."""
+    if not value or not _HEX_TEXT.fullmatch(value):
+        return value
+    try:
+        decoded = bytes.fromhex(value).decode("utf-8")
+    except ValueError:
+        return value
+    decoded = decoded.replace("\x00", " ").strip()
+    return decoded if decoded and decoded.isprintable() else value
+
+
+def _audit_command(fields: dict) -> str | None:
+    """Rebuild a readable command line from auditd EXECVE or PROCTITLE messages."""
+    message = fields.get("Message")
+    if not isinstance(message, str):
+        return None
+    if fields.get("AuditType") == "EXECVE":
+        args = sorted(((int(m[1]), m[2] if m[2] is not None else _audit_text(m[3]))
+                       for m in _AUDIT_ARG.finditer(message)), key=lambda item: item[0])
+        return " ".join(arg for _, arg in args if arg) or None
+    if fields.get("AuditType") == "PROCTITLE" and (match := _AUDIT_PROCTITLE.search(message)):
+        return match[1] if match[1] is not None else _audit_text(match[2])
+    return None
+
+
+def event_review_summary(event: Event, *, max_bytes=640) -> str:
     """Format bounded review context from normalized fields, with evidence first."""
-    fields = event.raw
+    fields = dict(event.raw)
     source = fields.get("SourceType") or Path(event.filepath).suffix.lstrip(".") or "unknown"
     parts = [f"source={source}", f"type={event.event_type}"]
-    for field in _REVIEW_FIELDS:
+    if event.timestamp:
+        parts.append(f"time={event.timestamp[:19]}")
+    if fields.get("AuditType"):
+        if command := _audit_command(fields):
+            fields["AuditArgs"] = command
+        if requested := fields.get("AuditRequestedCommand"):
+            fields["AuditRequestedCommand"] = _audit_text(str(requested))
+    # A rebuilt command line already states what the raw audit message says; keep the raw text last.
+    order = _REVIEW_FIELDS
+    if "AuditArgs" in fields:
+        order = tuple(f for f in _REVIEW_FIELDS if f != "Message") + ("Message",)
+    for field in order:
         value = fields.get(field)
         if value is not None and value != "":
-            excerpt = str(value).encode("utf-8", errors="replace")[:140].decode("utf-8", errors="ignore")
+            limit = 240 if field in _LONG_REVIEW_FIELDS else 140
+            excerpt = str(value).encode("utf-8", errors="replace")[:limit].decode("utf-8", errors="ignore")
             parts.append(f"{field}={excerpt}")
     return " | ".join(parts).encode("utf-8", errors="replace")[:max_bytes].decode("utf-8", errors="ignore")
 

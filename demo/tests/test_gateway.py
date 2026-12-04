@@ -28,7 +28,7 @@ class GatewayTests(unittest.TestCase):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append((self.path, body))
-                inputs = json.loads(body["messages"][1]["content"])
+                inputs = json.loads(body["messages"][1]["content"])["candidates"]
                 target = "pr-demo-002" if run_submission else "pr-1"
                 replies = []
                 for i, candidate in enumerate(inputs, 1):
@@ -150,7 +150,7 @@ class GatewayTests(unittest.TestCase):
     def test_submission_applies_review_to_scenario_output(self):
         requests, session, prediction = self.invoke(run_submission=True, fenced_json=True)
         self.assertEqual(len(requests), 1)
-        candidates = json.loads(requests[0][1]["messages"][1]["content"])
+        candidates = json.loads(requests[0][1]["messages"][1]["content"])["candidates"]
         candidate = next(c for c in candidates if c["physical_id"] == "pr-demo-002")
         self.assertEqual(candidate["context"]["physical_id"], "pr-demo-001")
         self.assertIn("DestinationIp=", candidate["summary"])

@@ -8,6 +8,7 @@ from ..correlation import host, process_identity
 from ..data_pipeline import event_review_summary
 from ..detection.zeek_connections import connection_behavior
 from ..scoring import HIGH_CONFIDENCE, select_candidates
+from .context import scene_context
 from .explore import exploration_candidates
 from .reviewer import MAX_SCENE_REQUESTS, REQUEST_SECONDS
 
@@ -51,10 +52,12 @@ def review_candidates(events, analysis):
     return next(_review_batches(events, analysis), [])
 
 
-def review_scene(events, analysis, reviewer, mode, *, rule_hits, deadline=None, remaining_scenes=0):
+def review_scene(events, analysis, reviewer, mode, *, rule_hits, deadline=None, remaining_scenes=0, scene=None):
     """Apply the scene's review budget without judging a candidate twice."""
     if mode == "off" or (mode == "live" and reviewer.disabled_reason):
         return [], []
+    if scene is None:
+        scene = scene_context(events, analysis)
     candidates = analysis["candidates"]
     sources = {e.raw.get("SourceType") for e in events}
     missing_ecar = "ecar" not in sources and bool(sources & {"sysmon", "windows_security"})
@@ -80,7 +83,7 @@ def review_scene(events, analysis, reviewer, mode, *, rule_hits, deadline=None, 
         next_batch = [] if strong else next(batches, [])
         decisions, info = reviewer.review(batch, mode, deadline=deadline,
                                           max_attempts=attempts_left, remaining_scenes=remaining_scenes,
-                                          retry_invalid=not next_batch)
+                                          retry_invalid=not next_batch, scene=scene)
         attempts_left -= max(1, len(info.get("attempted_models", ())))
         summaries = {c["candidate_id"]: c["summary"] for c in batch if c.get("exploration")}
         exploration_reviewed = {}
@@ -93,7 +96,7 @@ def review_scene(events, analysis, reviewer, mode, *, rule_hits, deadline=None, 
             if outcome == "support":
                 if not decision["tactics"]:
                     outcome = "missing_tactic"
-                elif not any(field in decision["reason"] for field in summaries[cid].split(" | ")[2:]):
+                elif not any(field in decision["reason"] for field in _evidence_fields(summaries[cid])):
                     outcome = "missing_quoted_field"
                 else:
                     outcome = "accepted"
@@ -107,6 +110,12 @@ def review_scene(events, analysis, reviewer, mode, *, rule_hits, deadline=None, 
             break
         batch = next_batch[:2] if info.get("invalid_result") and info.get("finish_reason") == "length" else next_batch
     return reviews, reports
+
+
+def _evidence_fields(summary):
+    """Summary fields that can carry behavioral evidence (not the source, type or time header)."""
+    return [field for field in summary.split(" | ")
+            if field.split("=", 1)[0] not in ("source", "type", "time")]
 
 
 def _has_corroborated_coverage(candidates, rule_hits):
@@ -266,7 +275,7 @@ def _review_payload(selected, event_by_id, linked, threshold, *, seen_evidence=(
                 entry["needs_context"] = True
         if other := linked.get(pid):
             entry["context"] = {"physical_id": other,
-                                "summary": event_review_summary(event_by_id[other], max_bytes=280)}
+                                "summary": event_review_summary(event_by_id[other], max_bytes=360)}
             entry["evidence_ids"].append(other)
             primary, context = event_by_id[pid], event_by_id[other]
             needs_chain = c.get("source") in ("windows_launch_connection", "linux_runtime_audit")
@@ -277,7 +286,7 @@ def _review_payload(selected, event_by_id, linked, threshold, *, seen_evidence=(
                               and (item in primaries or pending_actions.get(item, c["action_id"]) == c["action_id"])), None)
                 if extra:
                     entry["related"] = {
-                        "physical_id": extra, "summary": event_review_summary(event_by_id[extra], max_bytes=240),
+                        "physical_id": extra, "summary": event_review_summary(event_by_id[extra], max_bytes=320),
                     }
                     entry["evidence_ids"].append(extra)
             if host(primary) and host(primary) == host(context):
