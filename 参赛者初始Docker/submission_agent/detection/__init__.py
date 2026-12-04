@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from ipaddress import ip_address
+import os
 from pathlib import Path
 import re
 
@@ -74,7 +75,11 @@ def _public_address(value):
         return False
 
 
-def analyze(events: list[Event], hits: list[dict], *, correlate=True, coverage=True, threshold=MINIMUM_EVIDENCE) -> dict:
+def analyze(events: list[Event], hits: list[dict], *, correlate=True, coverage=True, threshold=MINIMUM_EVIDENCE,
+            seed_hook=None) -> dict:
+    disable_rules = os.environ.get("MOLE_DISABLE_RULES") == "1"
+    rules = {} if disable_rules else _RULES
+    local_paths = () if disable_rules else _LOCAL_PATHS
     event_by_id = {event.physical_id: event for event in events}
     candidates = {}
 
@@ -95,7 +100,7 @@ def analyze(events: list[Event], hits: list[dict], *, correlate=True, coverage=T
         event = event_by_id.get(hit.get("physical_id"))
         if event is None:
             raise ValueError("Zircolite returned an ID outside the scenario index")
-        score, tactic = _RULES.get(hit["rule_id"], (0.62, None))
+        score, tactic = rules.get(hit["rule_id"], (0.62, None))
         add(event, score, "zircolite", f"Sigma {hit['rule_id']}: {hit['title']}",
             tactics=[tactic] if tactic else hit["tactics"])
 
@@ -115,12 +120,15 @@ def analyze(events: list[Event], hits: list[dict], *, correlate=True, coverage=T
             add(event, 0.65, "python_supplement", f"Windows 进程来源：{kind}", tactics=["TA0002"])
         if shape[2].rsplit("/", 1)[-1] in _SHELLS and shape[1].startswith("/") and shapes[shape] <= 2:
             interactive.append(event)
-            if shape[1].startswith(_LOCAL_PATHS) and event.parent_process_key:
+            if shape[1].startswith(local_paths) and event.parent_process_key:
                 local.append(event)
                 if event.physical_id not in candidates:
                     add(event, 0.65, "python_supplement", "交互 shell 启动少见的本地程序", tactics=["TA0002"])
 
     if correlate:
+        # Independent vote sources may promote candidates to seed level before structural correlation runs.
+        if seed_hook is not None:
+            seed_hook(candidates, event_by_id)
         for pid, peer in local_launch_peers(local).items():
             add(event_by_id[pid], 0.83, "process_correlation", "同一账户和 shell 在一小时内启动同目录的多种少见本地程序",
                 tactics=["TA0002"], evidence=[peer])

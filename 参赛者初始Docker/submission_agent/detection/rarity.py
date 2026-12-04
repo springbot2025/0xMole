@@ -38,13 +38,24 @@ def _image(event):
     return image(event.raw.get("Image"))
 
 
+def process_pair(event):
+    """Normalized (host, parent basename, child basename) for process starts."""
+    if event.event_type != "process":
+        return None
+    machine = host(event)
+    parent = _basename(event.raw.get("ParentImage") or event.raw.get("ParentProcessName") or "")
+    child = _basename(_image(event))
+    return (machine, parent, child) if machine and parent and child else None
+
+
 def rarity_seeds(events, index: EvidenceIndex):
-    """Return {physical_id: [(score, reason, tactic)]} for records unusual within this scenario."""
+    """Return {physical_id: [(vote, reason, tactic)]} for records unusual within this scenario."""
     found = defaultdict(list)
 
-    def mark(event, score, reason, tactic=None):
+    def mark(event, _score, reason, tactic=None, vote="rarity"):
+        # Signature keeps a score slot for readability; the vote itself is what counts.
         if event is not None:
-            found[event.physical_id].append((score, reason, tactic))
+            found[event.physical_id].append((vote, reason, tactic, None))
 
     starts = [e for e in events if e.event_type == "process" and host(e) and _image(e)]
     if not starts:
@@ -52,13 +63,16 @@ def rarity_seeds(events, index: EvidenceIndex):
 
     # --- 1. Image rare on its host, launched from an interactive shell or service host -----------------
     host_images = defaultdict(Counter)
-    pair_counts = Counter()
+    members = defaultdict(list)
     for e in starts:
-        name = _basename(_image(e))
-        host_images[host(e)][name] += 1
-        parent = _basename(e.raw.get("ParentImage") or e.raw.get("ParentProcessName") or "")
-        if parent:
-            pair_counts[host(e), parent, name] += 1
+        host_images[host(e)][_basename(_image(e))] += 1
+        if pair := process_pair(e):
+            members[pair].append(e)
+    # --- 0. Parent->child edge rarely seen on this host --------------------------------------------
+    for key, rows in members.items():
+        if (n := len(rows)) <= 3:
+            for e in rows:
+                mark(e, None, f"{key[0]} 上罕见父子关系 {key[1]} → {key[2]}（共 {n} 次）", "TA0002")
     for e in starts:
         machine = host(e)
         name = _basename(_image(e))
@@ -102,7 +116,7 @@ def rarity_seeds(events, index: EvidenceIndex):
         port = e.raw.get("DestinationPort")
         if not _public(e.dst_ip) or dest_counts[host(e), e.dst_ip, port] > 2 or len(dest_hosts[e.dst_ip]) > 1:
             continue
-        mark(e, 0.70, f"仅本主机连接过的外部地址 {e.dst_ip}:{port}", "TA0011")
+        mark(e, 0.70, f"仅本主机连接过的外部地址 {e.dst_ip}:{port}", "TA0011", vote="net_rarity")
         if (owner := index.owner(e, 900)) is not None and _basename(_image(owner)) in INTERPRETERS | {name for name in host_images[host(owner)] if host_images[host(owner)][name] <= 3}:
             mark(owner, 0.74, f"本主机罕见程序 {_basename(_image(owner))} 发起了仅本主机出现的外部连接", "TA0011")
 

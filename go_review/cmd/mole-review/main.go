@@ -16,13 +16,17 @@ import (
 )
 
 type Candidate struct {
-	CandidateID string    `json:"candidate_id"`
-	PhysicalID  string    `json:"physical_id"`
-	EvidenceIDs []string  `json:"evidence_ids"`
-	Tactics     []string  `json:"tactics"`
-	Reasons     []string  `json:"reasons"`
-	Summary     string    `json:"summary"`
-	Context     *Evidence `json:"context,omitempty"`
+	CandidateID    string            `json:"candidate_id"`
+	PhysicalID     string            `json:"physical_id"`
+	EvidenceIDs    []string          `json:"evidence_ids"`
+	Tactics        []string          `json:"tactics"`
+	Reasons        []string          `json:"reasons,omitempty"`
+	Summary        string            `json:"summary"`
+	Context        *Evidence         `json:"context,omitempty"`
+	LocalReasons   []string          `json:"local_reasons,omitempty"`
+	LinkedEvidence *Evidence         `json:"linked_evidence,omitempty"`
+	Votes          []string          `json:"votes,omitempty"`
+	VoteReasons    map[string]string `json:"vote_reasons,omitempty"`
 }
 type Evidence struct {
 	PhysicalID string `json:"physical_id"`

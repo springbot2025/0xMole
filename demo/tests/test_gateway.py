@@ -8,7 +8,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from submission_agent.agent.reviewer import ReviewSession
+from submission_agent.agent.reviewer import MAX_OUTPUT_TOKENS, ReviewSession
 from submission_agent import runner
 
 
@@ -62,9 +62,13 @@ class GatewayTests(unittest.TestCase):
             with patch.dict(os.environ, env):
                 session = ReviewSession(BINARY)
                 if run_submission:
+                    hit = {"physical_id": "pr-demo-002", "rule_id": "synthetic", "title": "Synthetic signal",
+                           "level": "medium", "tactics": []}
                     with TemporaryDirectory() as output, patch.dict(os.environ, {
-                        "DATA_PATH": str(ROOT / "demo/sample"), "ANSWER_PATH": output,
-                    }), patch.object(runner, "ReviewSession", return_value=session):
+                        "DATA_PATH": str(ROOT / "demo/sample"), "ANSWER_PATH": output, "MOLE_RARITY": "1",
+                    }), patch.object(runner, "ReviewSession", return_value=session), patch.object(
+                        runner, "run_zircolite", return_value=([hit], {"status": "used"}),
+                    ):
                         self.assertEqual(runner.main(), 0)
                         answer = Path(output)
                         self.assertEqual((answer / "done.txt").stat().st_size, 0)
@@ -85,7 +89,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0][0], "/v1/chat/completions")
         self.assertEqual(requests[0][1]["reasoning_effort"], "none")
-        self.assertEqual(requests[0][1]["max_tokens"], 2000)
+        self.assertEqual(requests[0][1]["max_tokens"], MAX_OUTPUT_TOKENS)
         self.assertEqual(info["status"], "ok")
         self.assertEqual(reviews[0]["candidate_id"], "pr-1")
         self.assertEqual((session.usage_reports, session.input_tokens, session.output_tokens), (1, 100, 20))
@@ -98,11 +102,15 @@ class GatewayTests(unittest.TestCase):
     def test_submission_applies_review_to_scenario_output(self):
         requests, session, prediction = self.invoke(run_submission=True, fenced_json=True)
         self.assertEqual(len(requests), 1)
-        candidates = json.loads(requests[0][1]["messages"][1]["content"])
+        content = requests[0][1]["messages"][1]["content"]
+        candidates = json.loads(content.rsplit("\n\ncandidates: ", 1)[-1])
         candidate = next(c for c in candidates if c["physical_id"] == "pr-demo-002")
-        self.assertEqual(candidate["context"]["physical_id"], "pr-demo-001")
+        self.assertEqual(candidate["votes"], ["sigma"])
+        self.assertIn("Synthetic signal", candidate["vote_reasons"]["sigma"])
+        self.assertTrue(candidate["local_reasons"])
+        self.assertEqual(candidate["linked_evidence"]["physical_id"], "pr-demo-001")
         self.assertIn("DestinationIp=", candidate["summary"])
-        self.assertIn("CommandLine=", candidate["context"]["summary"])
+        self.assertIn("CommandLine=", candidate["linked_evidence"]["summary"])
         self.assertEqual(candidate["evidence_ids"], ["pr-demo-002", "pr-demo-001"])
         self.assertEqual(session.live_attempts, 1)
         self.assertEqual(prediction["ta_physical_ids"]["TA0011"], ["pr-demo-002"])
@@ -122,30 +130,30 @@ class GatewayTests(unittest.TestCase):
 
     def test_reported_token_overrun_disables_further_live_calls(self):
         requests, session, reviews, info = self.invoke(
-            usage_override={"prompt_tokens": 100, "completion_tokens": 2500}, try_next=True,
+            usage_override={"prompt_tokens": 100, "completion_tokens": 4500}, try_next=True,
         )
         self.assertEqual(len(requests), 1)
         self.assertEqual((reviews, info["status"]), ([], "limit_exceeded"))
-        self.assertAlmostEqual(session.accounted_yuan, .0202)
+        self.assertAlmostEqual(session.accounted_yuan, .0362)
 
     def test_unknown_usage_retains_reservation(self):
         _, session, _, info = self.invoke(with_usage=False)
         self.assertEqual(info["status"], "ok")
-        self.assertEqual(session.accounted_yuan, .032)
+        self.assertAlmostEqual(session.accounted_yuan, .048)
 
     def test_gateway_failure_does_not_retry(self):
         requests, session, reviews, info = self.invoke(status=429)
         self.assertEqual(len(requests), 1)
         self.assertEqual(info["status"], "failed")
         self.assertEqual(reviews, [])
-        self.assertEqual(session.accounted_yuan, .032)
+        self.assertAlmostEqual(session.accounted_yuan, .048)
 
     def test_incomplete_usage_does_not_become_zero_cost(self):
         for usage in ({}, {"prompt_tokens": 100}, {"completion_tokens": 20}):
             with self.subTest(usage=usage):
                 _, session, _, info = self.invoke(usage_override=usage)
                 self.assertEqual(info["status"], "ok")
-                self.assertEqual(session.accounted_yuan, .032)
+                self.assertAlmostEqual(session.accounted_yuan, .048)
 
 
 if __name__ == "__main__":

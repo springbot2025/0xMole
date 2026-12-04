@@ -150,7 +150,7 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(predictions("Windows/System32", "version.dll", True), [])
         self.assertEqual(predictions("apps", "app-private.dll", True), [])
 
-    def test_review_prioritizes_untagged_cross_source_evidence(self):
+    def test_review_prefers_linked_cross_source_evidence_for_voted_candidates(self):
         ids = [f"selected-{i}" for i in range(6)]
         trial_ids = [*ids, "untagged", "mandatory", "below-threshold", "same", "cross"]
         events = [replace(event(pid), raw={"SourceType": "zeek" if pid == "cross" else "sysmon"}) for pid in trial_ids]
@@ -165,11 +165,12 @@ class DetectionTests(unittest.TestCase):
                 ("below-threshold", 0.74, ["cross"]),
             ]
         ]
-        analysis = {"candidates": candidates, "selection": {"thresholds": {"minimum_evidence": 0.75}}}
-        batches = review_candidates(events, analysis)
+        for candidate in candidates:
+            if candidate["physical_id"] != "below-threshold":
+                candidate["votes"] = ["rarity"]
+        batches = review_candidates(events, {"candidates": candidates})
         batch = [c for b in batches for c in b]
-        # Highest local score first; a cross-source link breaks ties.
-        self.assertEqual([c["physical_id"] for c in batch], [ids[0], *ids[1:], "untagged", "below-threshold"])
+        self.assertEqual([c["physical_id"] for c in batch], [*ids, "untagged"])
         self.assertEqual(batch[0]["evidence_ids"], [ids[0], "cross"])
         self.assertIn("source=zeek", batch[0]["linked_evidence"]["summary"])
         self.assertEqual(batch[1]["evidence_ids"], [ids[1], "same"])
@@ -180,14 +181,16 @@ class DetectionTests(unittest.TestCase):
         reviews = [{"candidate_id": "pr-net", "decision": "uncertain", "tactics": [], "evidence_ids": []}]
         self.assertEqual(apply_reviews(original, reviews)["prediction"], original["prediction"])
 
-    def test_review_cannot_drop_mandatory_seed_and_reselects_medium(self):
+    def test_review_cannot_drop_v2_sources_even_with_votes(self):
         original = analyze([event("pr-seed"), network()], [])
+        for candidate in original["candidates"]:
+            candidate["votes"] = ["rarity"]
         result = apply_reviews(original, [
             {"candidate_id": "pr-seed", "decision": "exclude", "evidence_ids": ["pr-seed"]},
             {"candidate_id": "pr-net", "decision": "exclude", "evidence_ids": ["pr-net"]},
         ])
-        self.assertEqual(result["prediction"]["physical_id_set"], ["pr-seed"])
-        self.assertEqual(original["prediction"]["physical_id_set"], ["pr-net", "pr-seed"])
+        self.assertEqual(result["prediction"], original["prediction"])
+        self.assertEqual(result["prediction"]["physical_id_set"], ["pr-net", "pr-seed"])
 
     def test_ta_evidence_does_not_implicitly_enter_attack_id_set(self):
         original = analyze([event("pr-seed"), network("pr-net-a"), network("pr-net-b")], [])
