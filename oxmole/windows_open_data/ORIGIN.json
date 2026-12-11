@@ -1,0 +1,8 @@
+{
+  "upstream": "https://github.com/wagga40/Zircolite/tree/v4.10.2/rules",
+  "source_rules": "https://github.com/SigmaHQ/sigma/tree/5fe667d1135e87fd0172173004ef7de4199927e4",
+  "license": "DRL-1.1",
+  "upstream_file_sha256": "eff965c2ed9ab2d16605b2d4c4836fd5782ce46b6d4ba592fa30ce05970ed423",
+  "rules": 4529,
+  "transform": "Lossless gzip of the complete release file; per-rule authors, IDs, source file names and SQL retained."
+}

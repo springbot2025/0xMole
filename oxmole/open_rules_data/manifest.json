@@ -1,0 +1,45 @@
+{
+  "release": "v4.10.2",
+  "release_commit": "c392a005c786950f7b1d4b2dffa396820c5df4c1",
+  "upstream": "https://github.com/wagga40/Zircolite",
+  "upstream_manifest_sha256": "a9974133a5744d71c8a65e2122964521284a8b00bb0759d8f863918da67946ef",
+  "sources": {
+    "sigmahq": {
+      "repository": "SigmaHQ/sigma",
+      "revision": "5fe667d1135e87fd0172173004ef7de4199927e4",
+      "license": "DRL-1.1"
+    },
+    "dragon": {
+      "repository": "frknaykc/Dragon-ThreatResearchHQ",
+      "revision": "47b5f65e6e65dc9ce1a4829242cf61ff6e12eb98",
+      "license": "MIT"
+    },
+    "hatchepsoute": {
+      "repository": "Hatchepsoute/sigma-rules",
+      "revision": "3dd7e7075865be60d307aeb13deb33352e5429a5",
+      "license": "Apache-2.0"
+    },
+    "tyrian": {
+      "repository": "zshguy/tyrian-detection-pack",
+      "revision": "b2cea417bcbd1316ac571b29a5dc459ce387a7c2",
+      "license": "MIT"
+    },
+    "wrg11": {
+      "repository": "WRG-11/wrg-sigma-rules",
+      "revision": "41c54e3fd9042b29ebe458f6c7388b14b8a62df1",
+      "license": "MIT"
+    }
+  },
+  "artifacts": {
+    "licenses/sigmahq.txt": "4213ed7e21d9435b0aa0aa7d11016e6ab3e4664fa71738ff507306fadce79597",
+    "rules_linux.json": "e6e0b0cf82f352037a5e4bc271d089ca37ad3ebf10f34302e3cefd47a9898a7e",
+    "licenses/dragon.txt": "a7cbd353d10a0d200d812d2df0a2e62788fca4561c7fd31ca54ebec7382312d1",
+    "rules_dragon_linux.json": "9e1218e721869d5c57ecb7c719c028b441bdb3cb1be09a4c0bda4fa3280eeb68",
+    "licenses/hatchepsoute.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "rules_hatchepsoute_linux.json": "4d74d6e547c0bf94a2a7e233a9819023144624fe2288fb4a34fdd528c319d744",
+    "licenses/tyrian.txt": "440e050b15431621a0768e2be8f5a0e9c4eaca730989b31e3e45130a0043b85a",
+    "rules_tyrian_linux.json": "3ad73685fd84a02362c86322e4ddeefe34e7d2cfcbd22aed403bc681dcde0786",
+    "licenses/wrg11.txt": "2af072a300d0c32eac227a1649b34221128b2396c2e44f7571716ff45154c5a1",
+    "rules_wrg11_linux.json": "86e3b53e5c8255af69a5e33a7bfd2686eb3e275f19d7e1e6390945d31e1f3840"
+  }
+}

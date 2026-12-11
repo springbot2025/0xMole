@@ -1,0 +1,906 @@
+{
+  "license": "Detection Rule License 1.1",
+  "license_url": "https://github.com/SigmaHQ/Detection-Rule-License/blob/bcbdc605172d00390572cd774ba395ec9e975dfc/LICENSE.Detection.Rules.md",
+  "spec_revision": "ba9251aa834b11a70dbf80836b453dba99c5159e",
+  "revision": "9688134317a26242bf6e3a1a047e2a4451fcd648",
+  "adaptation": "Compiled literal selections and exclusions; local semantic gates narrow matches.",
+  "rules": [
+    {
+      "key": "antivirus-filter",
+      "tactic": "TA0112",
+      "category": "registry_set",
+      "id": "31e124fb-5dc4-42a0-83b3-44a69c77b271",
+      "title": "Antivirus Filter Driver Disallowed On Dev Drive - Registry",
+      "author": "@kostastsale, Nasreddine Bencherchali (Nextron Systems)",
+      "url": "https://github.com/SigmaHQ/sigma/blob/9688134317a26242bf6e3a1a047e2a4451fcd648/rules/windows/registry/registry_set/registry_set_devdrv_disallow_antivirus_filter.yml",
+      "source_sha256": "62ca9c6ae2c2e7eb324e03294155603cc26cdfc85fee350014e0eb06b515ba53",
+      "status": "test",
+      "level": "high",
+      "groups": [
+        [
+          [
+            [
+              "targetobject",
+              "endswith",
+              false,
+              [
+                "\\filtermanager\\fltmgrdevdriveallowantivirusfilter"
+              ]
+            ],
+            [
+              "details",
+              "equals",
+              false,
+              [
+                "dword (0x00000000)"
+              ]
+            ]
+          ]
+        ]
+      ],
+      "condition": [
+        [
+          false,
+          false,
+          [
+            0
+          ]
+        ]
+      ]
+    },
+    {
+      "key": "audit-state",
+      "tactic": "TA0112",
+      "category": "security",
+      "id": "ab4561b1-6c7e-48a7-ad08-087cfb9ce8f1",
+      "title": "Important Windows Event Auditing Disabled",
+      "author": "Nasreddine Bencherchali (Nextron Systems)",
+      "url": "https://github.com/SigmaHQ/sigma/blob/9688134317a26242bf6e3a1a047e2a4451fcd648/rules/windows/builtin/security/win_security_disable_event_auditing_critical.yml",
+      "source_sha256": "3184184bbb09025daddaa1ce60c2e7d8a6852de4fca7538c83eb99dd4a5787cc",
+      "status": "test",
+      "level": "high",
+      "groups": [
+        [
+          [
+            [
+              "eventid",
+              "equals",
+              false,
+              [
+                "4719"
+              ]
+            ],
+            [
+              "subcategoryguid",
+              "equals",
+              false,
+              [
+                "{0cce9210-69ae-11d9-bed3-505054503030}",
+                "{0cce9211-69ae-11d9-bed3-505054503030}",
+                "{0cce9212-69ae-11d9-bed3-505054503030}",
+                "{0cce9215-69ae-11d9-bed3-505054503030}",
+                "{0cce921b-69ae-11d9-bed3-505054503030}",
+                "{0cce922b-69ae-11d9-bed3-505054503030}",
+                "{0cce922f-69ae-11d9-bed3-505054503030}",
+                "{0cce9230-69ae-11d9-bed3-505054503030}",
+                "{0cce9235-69ae-11d9-bed3-505054503030}",
+                "{0cce9236-69ae-11d9-bed3-505054503030}",
+                "{0cce9237-69ae-11d9-bed3-505054503030}",
+                "{0cce923f-69ae-11d9-bed3-505054503030}",
+                "{0cce9240-69ae-11d9-bed3-505054503030}",
+                "{0cce9242-69ae-11d9-bed3-505054503030}"
+              ]
+            ],
+            [
+              "auditpolicychanges",
+              "contains",
+              false,
+              [
+                "%%8448",
+                "%%8450"
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              "eventid",
+              "equals",
+              false,
+              [
+                "4719"
+              ]
+            ],
+            [
+              "subcategoryguid",
+              "equals",
+              false,
+              [
+                "{0cce9217-69ae-11d9-bed3-505054503030}"
+              ]
+            ],
+            [
+              "auditpolicychanges",
+              "contains",
+              false,
+              [
+                "%%8448"
+              ]
+            ]
+          ]
+        ]
+      ],
+      "condition": [
+        [
+          false,
+          false,
+          [
+            0,
+            1
+          ]
+        ]
+      ]
+    },
+    {
+      "key": "directory-db",
+      "tactic": "TA0006",
+      "category": "file_event",
+      "id": "11b1ed55-154d-4e82-8ad7-83739298f720",
+      "title": "NTDS.DIT Creation By Uncommon Process",
+      "author": "Florian Roth (Nextron Systems), Nasreddine Bencherchali (Nextron Systems)",
+      "url": "https://github.com/SigmaHQ/sigma/blob/9688134317a26242bf6e3a1a047e2a4451fcd648/rules/windows/file/file_event/file_event_win_ntds_dit_uncommon_process.yml",
+      "source_sha256": "4436b490503eff6815d67437c67e4e34f6cb74c2fdbbcdd12565cfba9027d8e5",
+      "status": "test",
+      "level": "high",
+      "groups": [
+        [
+          [
+            [
+              "targetfilename",
+              "endswith",
+              false,
+              [
+                "\\ntds.dit"
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              "image",
+              "endswith",
+              false,
+              [
+                "\\cmd.exe",
+                "\\cscript.exe",
+                "\\mshta.exe",
+                "\\powershell.exe",
+                "\\pwsh.exe",
+                "\\regsvr32.exe",
+                "\\rundll32.exe",
+                "\\wscript.exe",
+                "\\wsl.exe",
+                "\\wt.exe"
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              "image",
+              "contains",
+              false,
+              [
+                "\\appdata\\",
+                "\\temp\\",
+                "\\public\\",
+                "\\perflogs\\"
+              ]
+            ]
+          ]
+        ]
+      ],
+      "condition": [
+        [
+          false,
+          false,
+          [
+            0
+          ]
+        ],
+        [
+          false,
+          false,
+          [
+            1,
+            2
+          ]
+        ]
+      ]
+    },
+    {
+      "key": "dsrm-logon",
+      "tactic": "TA0003",
+      "category": "registry_set",
+      "id": "b61e87c0-50db-4b2e-8986-6a2be94b33b0",
+      "title": "Directory Service Restore Mode(DSRM) Registry Value Tampering",
+      "author": "Nischal Khadgi",
+      "url": "https://github.com/SigmaHQ/sigma/blob/9688134317a26242bf6e3a1a047e2a4451fcd648/rules/windows/registry/registry_set/registry_set_dsrm_tampering.yml",
+      "source_sha256": "61912245ed293292b1b1774d27ca88a7bb52ab327617ff5a3d7578826d8da640",
+      "status": "test",
+      "level": "high",
+      "groups": [
+        [
+          [
+            [
+              "targetobject",
+              "endswith",
+              false,
+              [
+                "\\control\\lsa\\dsrmadminlogonbehavior"
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              "details",
+              "equals",
+              false,
+              [
+                "dword (0x00000000)"
+              ]
+            ]
+          ]
+        ]
+      ],
+      "condition": [
+        [
+          false,
+          false,
+          [
+            0
+          ]
+        ],
+        [
+          true,
+          false,
+          [
+            1
+          ]
+        ]
+      ]
+    },
+    {
+      "key": "eventlog-path",
+      "tactic": "TA0112",
+      "category": "registry_set",
+      "id": "0cb8d736-995d-4ce7-a31e-1e8d452a1459",
+      "title": "Potential EventLog File Location Tampering",
+      "author": "D3F7A5105",
+      "url": "https://github.com/SigmaHQ/sigma/blob/9688134317a26242bf6e3a1a047e2a4451fcd648/rules/windows/registry/registry_set/registry_set_evtx_file_key_tamper.yml",
+      "source_sha256": "a4cee95129b278f7002768e0411adcff97ba82936467c410e00d6d0e4ea819e4",
+      "status": "test",
+      "level": "high",
+      "groups": [
+        [
+          [
+            [
+              "targetobject",
+              "contains",
+              false,
+              [
+                "\\system\\currentcontrolset\\services\\eventlog\\"
+              ]
+            ],
+            [
+              "targetobject",
+              "endswith",
+              false,
+              [
+                "\\file"
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              "details",
+              "contains",
+              false,
+              [
+                "\\system32\\winevt\\logs\\"
+              ]
+            ]
+          ]
+        ]
+      ],
+      "condition": [
+        [
+          false,
+          false,
+          [
+            0
+          ]
+        ],
+        [
+          true,
+          false,
+          [
+            1
+          ]
+        ]
+      ]
+    },
+    {
+      "key": "hidden-task",
+      "tactic": "TA0112",
+      "category": "registry_set",
+      "id": "5b16df71-8615-4f7f-ac9b-6c43c0509e61",
+      "title": "Hide Schedule Task Via Index Value Tamper",
+      "author": "Nasreddine Bencherchali (Nextron Systems)",
+      "url": "https://github.com/SigmaHQ/sigma/blob/9688134317a26242bf6e3a1a047e2a4451fcd648/rules/windows/registry/registry_set/registry_set_hide_scheduled_task_via_index_tamper.yml",
+      "source_sha256": "5cdd07e59ded29ee8e2c017e615915c4575c236ad3b08621b52dcf0d05529e27",
+      "status": "test",
+      "level": "high",
+      "groups": [
+        [
+          [
+            [
+              "targetobject",
+              "contains",
+              true,
+              [
+                "\\software\\microsoft\\windows nt\\currentversion\\schedule\\taskcache\\tree\\",
+                "index"
+              ]
+            ],
+            [
+              "details",
+              "equals",
+              false,
+              [
+                "dword (0x00000000)"
+              ]
+            ]
+          ]
+        ]
+      ],
+      "condition": [
+        [
+          false,
+          false,
+          [
+            0
+          ]
+        ]
+      ]
+    },
+    {
+      "key": "lsass-access",
+      "tactic": "TA0006",
+      "category": "process_access",
+      "id": "a49fa4d5-11db-418c-8473-1e014a8dd462",
+      "title": "Lsass Memory Dump via Comsvcs DLL",
+      "author": "Roberto Rodriguez (Cyb3rWard0g), OTR (Open Threat Research)",
+      "url": "https://github.com/SigmaHQ/sigma/blob/9688134317a26242bf6e3a1a047e2a4451fcd648/rules/windows/process_access/proc_access_win_lsass_dump_comsvcs_dll.yml",
+      "source_sha256": "f5d1a158c4cce63db599f3ce4f231769304f3c7cbbc4909e25bf833028524e67",
+      "status": "test",
+      "level": "high",
+      "groups": [
+        [
+          [
+            [
+              "targetimage",
+              "endswith",
+              false,
+              [
+                "\\lsass.exe"
+              ]
+            ],
+            [
+              "sourceimage",
+              "endswith",
+              false,
+              [
+                "\\rundll32.exe"
+              ]
+            ],
+            [
+              "calltrace",
+              "contains",
+              false,
+              [
+                "comsvcs.dll"
+              ]
+            ]
+          ]
+        ]
+      ],
+      "condition": [
+        [
+          false,
+          false,
+          [
+            0
+          ]
+        ]
+      ]
+    },
+    {
+      "key": "lsass-file",
+      "tactic": "TA0006",
+      "category": "file_event",
+      "id": "69ca12af-119d-44ed-b50f-a47af0ebc364",
+      "title": "LSASS Process Memory Dump Creation Via Taskmgr.EXE",
+      "author": "Swachchhanda Shrawan Poudel",
+      "url": "https://github.com/SigmaHQ/sigma/blob/9688134317a26242bf6e3a1a047e2a4451fcd648/rules/windows/file/file_event/file_event_win_taskmgr_lsass_dump.yml",
+      "source_sha256": "73247aaa9640ddc30f382da2a0718643f2f82403509db385c111205b611fb814",
+      "status": "test",
+      "level": "high",
+      "groups": [
+        [
+          [
+            [
+              "image",
+              "endswith",
+              false,
+              [
+                ":\\windows\\system32\\taskmgr.exe",
+                ":\\windows\\syswow64\\taskmgr.exe"
+              ]
+            ],
+            [
+              "targetfilename",
+              "contains",
+              true,
+              [
+                "\\appdata\\local\\temp\\",
+                "\\lsass",
+                ".dmp"
+              ]
+            ]
+          ]
+        ]
+      ],
+      "condition": [
+        [
+          false,
+          false,
+          [
+            0
+          ]
+        ]
+      ]
+    },
+    {
+      "key": "netsh-helper",
+      "tactic": "TA0003",
+      "category": "registry_set",
+      "id": "e7b18879-676e-4a0e-ae18-27039185a8e7",
+      "title": "New Netsh Helper DLL Registered From A Suspicious Location",
+      "author": "Nasreddine Bencherchali (Nextron Systems)",
+      "url": "https://github.com/SigmaHQ/sigma/blob/9688134317a26242bf6e3a1a047e2a4451fcd648/rules/windows/registry/registry_set/registry_set_netsh_help_dll_persistence_susp_location.yml",
+      "source_sha256": "fa6f371c0b7103c6bb8090607c2aea50864d82924844b24f3a9aafa2ca8353dd",
+      "status": "test",
+      "level": "high",
+      "groups": [
+        [
+          [
+            [
+              "targetobject",
+              "contains",
+              false,
+              [
+                "\\software\\microsoft\\netsh"
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              "details",
+              "contains",
+              false,
+              [
+                ":\\perflogs\\",
+                ":\\users\\public\\",
+                ":\\windows\\temp\\",
+                "\\appdata\\local\\temp\\",
+                "\\temporary internet"
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              "details",
+              "contains",
+              true,
+              [
+                ":\\users\\",
+                "\\favorites\\"
+              ]
+            ]
+          ],
+          [
+            [
+              "details",
+              "contains",
+              true,
+              [
+                ":\\users\\",
+                "\\favourites\\"
+              ]
+            ]
+          ],
+          [
+            [
+              "details",
+              "contains",
+              true,
+              [
+                ":\\users\\",
+                "\\contacts\\"
+              ]
+            ]
+          ],
+          [
+            [
+              "details",
+              "contains",
+              true,
+              [
+                ":\\users\\",
+                "\\pictures\\"
+              ]
+            ]
+          ]
+        ]
+      ],
+      "condition": [
+        [
+          false,
+          false,
+          [
+            0
+          ]
+        ],
+        [
+          false,
+          false,
+          [
+            1,
+            2
+          ]
+        ]
+      ]
+    },
+    {
+      "key": "powershell-audit",
+      "tactic": "TA0112",
+      "category": "registry_set",
+      "id": "fecfd1a1-cc78-4313-a1ea-2ee2e8ec27a7",
+      "title": "PowerShell Logging Disabled Via Registry Key Tampering",
+      "author": "frack113",
+      "url": "https://github.com/SigmaHQ/sigma/blob/9688134317a26242bf6e3a1a047e2a4451fcd648/rules/windows/registry/registry_set/registry_set_powershell_logging_disabled.yml",
+      "source_sha256": "def2d009946917f0241a2871f0ae7ddefcc19f4a86bf88b629818c2b2a032890",
+      "status": "test",
+      "level": "high",
+      "groups": [
+        [
+          [
+            [
+              "targetobject",
+              "contains",
+              false,
+              [
+                "\\microsoft\\windows\\powershell\\",
+                "\\microsoft\\powershellcore\\"
+              ]
+            ],
+            [
+              "targetobject",
+              "endswith",
+              false,
+              [
+                "\\modulelogging\\enablemodulelogging",
+                "\\scriptblocklogging\\enablescriptblocklogging",
+                "\\scriptblocklogging\\enablescriptblockinvocationlogging",
+                "\\transcription\\enabletranscripting",
+                "\\transcription\\enableinvocationheader",
+                "\\enablescripts"
+              ]
+            ],
+            [
+              "details",
+              "equals",
+              false,
+              [
+                "dword (0x00000000)"
+              ]
+            ]
+          ]
+        ]
+      ],
+      "condition": [
+        [
+          false,
+          false,
+          [
+            0
+          ]
+        ]
+      ]
+    },
+    {
+      "key": "rdp-control",
+      "tactic": "TA0008",
+      "category": "process_creation",
+      "id": "6ba5a05f-b095-4f0a-8654-b825f4f16334",
+      "title": "Potential MSTSC Shadowing Activity",
+      "author": "Florian Roth (Nextron Systems)",
+      "url": "https://github.com/SigmaHQ/sigma/blob/9688134317a26242bf6e3a1a047e2a4451fcd648/rules/windows/process_creation/proc_creation_win_mstsc_rdp_hijack_shadowing.yml",
+      "source_sha256": "5ee428e9ecfb4a897249ad1a53d1b7cc23382cb71efa79cd57423e94613b416a",
+      "status": "test",
+      "level": "high",
+      "groups": [
+        [
+          [
+            [
+              "commandline",
+              "contains",
+              true,
+              [
+                "noconsentprompt",
+                "shadow:"
+              ]
+            ]
+          ]
+        ]
+      ],
+      "condition": [
+        [
+          false,
+          false,
+          [
+            0
+          ]
+        ]
+      ]
+    },
+    {
+      "key": "recovery-setting",
+      "tactic": "TA0040",
+      "category": "process_creation",
+      "id": "1444443e-6757-43e4-9ea4-c8fc705f79a2",
+      "title": "Boot Configuration Tampering Via Bcdedit.EXE",
+      "author": "E.M. Anhaus (originally from Atomic Blue Detections, Endgame), oscd.community",
+      "url": "https://github.com/SigmaHQ/sigma/blob/9688134317a26242bf6e3a1a047e2a4451fcd648/rules/windows/process_creation/proc_creation_win_bcdedit_boot_conf_tamper.yml",
+      "source_sha256": "427a4c4f4e21d1b06f0cd89e15139f38096bf903c9f471fcbd5e460314fb095e",
+      "status": "stable",
+      "level": "high",
+      "groups": [
+        [
+          [
+            [
+              "image",
+              "endswith",
+              false,
+              [
+                "\\bcdedit.exe"
+              ]
+            ]
+          ],
+          [
+            [
+              "originalfilename",
+              "equals",
+              false,
+              [
+                "bcdedit.exe"
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              "commandline",
+              "contains",
+              false,
+              [
+                "set"
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              "commandline",
+              "contains",
+              true,
+              [
+                "bootstatuspolicy",
+                "ignoreallfailures"
+              ]
+            ]
+          ],
+          [
+            [
+              "commandline",
+              "contains",
+              true,
+              [
+                "recoveryenabled",
+                "no"
+              ]
+            ]
+          ]
+        ]
+      ],
+      "condition": [
+        [
+          false,
+          true,
+          [
+            0,
+            1,
+            2
+          ]
+        ]
+      ]
+    },
+    {
+      "key": "shadow-script",
+      "tactic": "TA0040",
+      "category": "ps_script",
+      "id": "c1337eb8-921a-4b59-855b-4ba188ddcc42",
+      "title": "Deletion of Volume Shadow Copies via WMI with PowerShell - PS Script",
+      "author": "Tim Rauch, frack113",
+      "url": "https://github.com/SigmaHQ/sigma/blob/9688134317a26242bf6e3a1a047e2a4451fcd648/rules/windows/powershell/powershell_script/posh_ps_susp_win32_shadowcopy_deletion.yml",
+      "source_sha256": "bfdfb814422c0b977157c8bbc5ce2a767bad930c1848c7f90ed6d141340fc894",
+      "status": "test",
+      "level": "high",
+      "groups": [
+        [
+          [
+            [
+              "scriptblocktext",
+              "contains",
+              false,
+              [
+                "get-wmiobject",
+                "gwmi",
+                "get-ciminstance",
+                "gcim"
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              "scriptblocktext",
+              "contains",
+              false,
+              [
+                "win32_shadowcopy"
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              "scriptblocktext",
+              "contains",
+              false,
+              [
+                ".delete()",
+                "remove-wmiobject",
+                "rwmi",
+                "remove-ciminstance",
+                "rcim"
+              ]
+            ]
+          ]
+        ]
+      ],
+      "condition": [
+        [
+          false,
+          true,
+          [
+            0,
+            1,
+            2
+          ]
+        ]
+      ]
+    },
+    {
+      "key": "trace-session",
+      "tactic": "TA0112",
+      "category": "process_creation",
+      "id": "cd1f961e-0b96-436b-b7c6-38da4583ec00",
+      "title": "Suspicious Windows Trace ETW Session Tamper Via Logman.EXE",
+      "author": "Florian Roth (Nextron Systems)",
+      "url": "https://github.com/SigmaHQ/sigma/blob/9688134317a26242bf6e3a1a047e2a4451fcd648/rules/windows/process_creation/proc_creation_win_logman_disable_eventlog.yml",
+      "source_sha256": "44fd5e2f773bd6ea70090b8ef5c017433e8b70a73078573f085922a7346d7d6a",
+      "status": "test",
+      "level": "high",
+      "groups": [
+        [
+          [
+            [
+              "image",
+              "endswith",
+              false,
+              [
+                "\\logman.exe"
+              ]
+            ]
+          ],
+          [
+            [
+              "originalfilename",
+              "equals",
+              false,
+              [
+                "logman.exe"
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              "commandline",
+              "contains",
+              false,
+              [
+                "stop ",
+                "delete "
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            [
+              "commandline",
+              "contains",
+              false,
+              [
+                "circular kernel context logger",
+                "eventlog-",
+                "sysmon trace",
+                "sysmondnsetwsession"
+              ]
+            ]
+          ]
+        ]
+      ],
+      "condition": [
+        [
+          false,
+          true,
+          [
+            0,
+            1,
+            2
+          ]
+        ]
+      ]
+    }
+  ]
+}

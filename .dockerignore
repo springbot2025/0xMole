@@ -1,0 +1,10 @@
+*
+!Dockerfile
+!requirements.txt
+!oxmole/
+!oxmole/**
+!vendor/
+!vendor/wheels/
+!vendor/wheels/*.whl
+**/__pycache__/
+**/*.pyc

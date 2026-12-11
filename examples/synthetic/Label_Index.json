@@ -1,0 +1,26 @@
+{
+  "pr-demo-001": {
+    "filepath": "data/demo-host.example.invalid/windows_event_security.xml",
+    "linenumber": 1
+  },
+  "pr-demo-002": {
+    "filepath": "data/demo-host.example.invalid/windows_event_security.xml",
+    "linenumber": 2
+  },
+  "pr-demo-003": {
+    "filepath": "data/demo-host.example.invalid/windows_event_security.xml",
+    "linenumber": 3
+  },
+  "pr-demo-004": {
+    "filepath": "data/demo-host.example.invalid/windows_event_security.xml",
+    "linenumber": 4
+  },
+  "pr-demo-005": {
+    "filepath": "data/demo-host.example.invalid/windows_event_security.xml",
+    "linenumber": 5
+  },
+  "pr-demo-006": {
+    "filepath": "data/demo-host.example.invalid/windows_event_security.xml",
+    "linenumber": 6
+  }
+}

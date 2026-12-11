@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oxmole"
+version = "0.30.0"
+description = "Security log analysis and ATT&CK evidence correlation"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["regex==2026.5.9"]
+
+[project.scripts]
+oxmole = "oxmole.runner:main"
+
+[tool.setuptools.packages.find]
+include = ["oxmole"]
+
+[tool.setuptools.package-data]
+oxmole = [
+    "windows_sigma_rules.json",
+    "open_rules_data/*.json",
+    "open_rules_data/licenses/*",
+    "windows_open_data/*",
+]
